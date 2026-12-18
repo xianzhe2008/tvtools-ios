@@ -300,7 +300,7 @@ final class TVViewModel: ObservableObject {
             isBusy = false; progress = 0
         }
     }
-    func pushAndInstall(tempURL: URL, remotePath: String, setHomePackage: String?) async throws {
+    func pushAndInstall(tempURL: URL, remotePath: String, setHomePackage: String?, expectedPackage: String? = nil) async throws {
         try await client.pushFile(localURL: tempURL, remotePath: remotePath) { [weak self] f in
             Task { @MainActor in self?.progress = f }
         }
@@ -308,6 +308,12 @@ final class TVViewModel: ObservableObject {
         _ = try? await client.shell("settings put global verifier_verify_adb_installs 0")
         let out = try await client.shell("pm install -r \(remotePath)")
         appendLog("安装结果: \(out.isEmpty ? "(无输出)" : out)")
+        if out.contains("Success"), let pkg = expectedPackage ?? setHomePackage {
+            let path = try await client.shell("pm path \(pkg)")
+            appendLog(path.contains("package:")
+                ? "验证通过：\(pkg) 已装到电视（\(path.trimmingCharacters(in: .whitespacesAndNewlines))）"
+                : "警告：安装报 Success 但电视上查不到 \(pkg)，可能被 TCL 拦截，请在电视上确认")
+        }
         if let pkg = setHomePackage, out.contains("Success") {
             await setupDesktop(package: pkg)
         }
@@ -363,7 +369,8 @@ final class TVViewModel: ObservableObject {
                 try data.write(to: tempURL)
                 appendLog("下载完成 \(data.count / 1024)KB，推送到电视…")
                 try await pushAndInstall(tempURL: tempURL, remotePath: "/data/local/tmp/\(app.package).apk",
-                                         setHomePackage: setHome ? app.package : nil)
+                                         setHomePackage: setHome ? app.package : nil,
+                                         expectedPackage: app.package)
             } catch { appendLog("云端安装失败: \(error.localizedDescription)") }
             isBusy = false; progress = 0
         }
@@ -1464,7 +1471,7 @@ struct ContentView: View {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 3.3 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 3.3.4 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }

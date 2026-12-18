@@ -281,13 +281,152 @@ final class ADBClient {
 
     // MARK: - Sync 推送文件
 
-    /// 用 ADB sync 协议把本地文件推到电视指定路径（流式分片，不整包拼内存）。
+    /// 推送文件到电视：先走 sync 通道；TCL 等固件拒绝 sync 时自动兜底
+    /// exec 流式写文件，exec 再被拒则 base64 分片经 shell 解码。
+    /// 所有 APK 推送入口（云端桌面/应用/游戏、本地文件）共用这条兜底。
     func pushFile(localURL: URL, remotePath: String, progress: @escaping (Double) -> Void) async throws {
         guard isConnected else { throw ADBError.notConnected }
         let data = try Data(contentsOf: localURL)
         guard data.count <= 512 * 1_048_576 else {
             throw ADBError.syncFailed("文件过大（\(data.count / 1_048_576)MB），暂不支持推送")
         }
+        log("推送 \(data.count / 1024)KB 到 \(remotePath)，先试 sync 通道")
+        do {
+            try await pushViaSync(data: data, remotePath: remotePath, progress: progress)
+            log("sync 通道推送完成")
+            return
+        } catch let error as ADBError {
+            guard case .syncFailed(let reason) = error else { throw error }
+            log("sync 通道失败（\(reason)），自动改走 exec 通道推送")
+            progress(0)
+        }
+        do {
+            try await pushViaExec(data: data, remotePath: remotePath, progress: progress)
+            log("exec 通道推送完成")
+            return
+        } catch {
+            log("exec 通道失败（\(error.localizedDescription)），自动改走 base64 分片通道")
+            progress(0)
+        }
+        try await pushViaBase64(data: data, remotePath: remotePath, progress: progress)
+        log("base64 通道推送完成")
+    }
+
+    private func shellQuoted(_ path: String) -> String {
+        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// 打开一条 ADB 流服务（sync:/exec:...），等电视 OKAY；CLSE 即被拒。
+    private func openStream(service: String, step: String) async throws -> (localID: UInt32, remoteID: UInt32) {
+        let localID = allocateLocalID()
+        var payload = Data(service.utf8)
+        payload.append(0)
+        try await sendMessage(command: ADBCommand.open, arg0: localID, arg1: 0, payload: payload)
+        while true {
+            let msg = try await readMessage(timeout: 15, step: step)
+            if msg.command == ADBCommand.okay { return (localID, msg.arg0) }
+            if msg.command == ADBCommand.clse {
+                throw ADBError.syncFailed("电视拒绝 \(service.prefix(while: { $0 != ":" })) 服务")
+            }
+            log("\(step)：忽略意外命令 \(ADBCommand.name(msg.command))，继续等")
+        }
+    }
+
+    /// 兜底一：exec:cat > 文件，原始字节流式写入（无 PTY，不会改字节）。
+    private func pushViaExec(data: Data, remotePath: String, progress: @escaping (Double) -> Void) async throws {
+        let (localID, remoteID) = try await openStream(
+            service: "exec:cat > \(shellQuoted(remotePath))", step: "exec 推送等电视接受")
+        log("exec 通道已打开，流式写入中…")
+        var output = Data()
+        let chunkSize = 16 * 1024
+        var offset = 0
+        while offset < data.count {
+            let end = min(offset + chunkSize, data.count)
+            try await sendMessage(command: ADBCommand.wrte, arg0: localID, arg1: remoteID,
+                                  payload: data.subdata(in: offset..<end))
+            offset = end
+            progress(Double(offset) / Double(max(data.count, 1)))
+            // 等电视 OKAY 做流控；期间的 WRTE 是命令输出（报错文本），收下并确认
+            var acked = false
+            while !acked {
+                let msg = try await readMessage(timeout: 60, step: "exec 推送等电视确认（已发\(offset / 1024)KB）")
+                switch msg.command {
+                case ADBCommand.okay:
+                    acked = true
+                case ADBCommand.wrte:
+                    output.append(msg.payload)
+                    try? await sendMessage(command: ADBCommand.okay, arg0: localID, arg1: msg.arg0, payload: Data())
+                case ADBCommand.clse:
+                    let text = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw ADBError.syncFailed("exec 推送中途被电视关闭（已发\(offset / 1024)/\(data.count / 1024)KB）\(text.isEmpty ? "" : "：\(text)")")
+                default:
+                    throw ADBError.protocolError("exec 推送阶段收到意外命令 \(ADBCommand.name(msg.command))")
+                }
+            }
+        }
+        // 关流表示 EOF，cat 写完文件后电视回 CLSE
+        try await sendMessage(command: ADBCommand.clse, arg0: localID, arg1: remoteID, payload: Data())
+        var closed = false
+        while !closed {
+            let msg = try await readMessage(timeout: 30, step: "exec 推送等电视收尾")
+            switch msg.command {
+            case ADBCommand.clse:
+                closed = true
+            case ADBCommand.wrte:
+                output.append(msg.payload)
+                try? await sendMessage(command: ADBCommand.okay, arg0: localID, arg1: msg.arg0, payload: Data())
+            case ADBCommand.okay:
+                continue
+            default:
+                throw ADBError.protocolError("exec 收尾阶段收到意外命令 \(ADBCommand.name(msg.command))")
+            }
+        }
+        let text = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { log("exec 推送电视输出: \(text)") }
+        try await verifyRemoteSize(remotePath: remotePath, expected: data.count, channel: "exec")
+    }
+
+    /// 兜底二：base64 分片经 shell 追加写入，再在电视上解码。最慢但最稳。
+    private func pushViaBase64(data: Data, remotePath: String, progress: @escaping (Double) -> Void) async throws {
+        let b64Path = remotePath + ".b64"
+        log("base64 通道：分片经 shell 写入（文件较大时会慢一些）…")
+        _ = try await shell("rm -f \(shellQuoted(b64Path)) \(shellQuoted(remotePath))")
+        let encoded = data.base64EncodedString()
+        let chunkChars = 12_000
+        var index = encoded.startIndex
+        var sent = 0
+        while index < encoded.endIndex {
+            let end = encoded.index(index, offsetBy: chunkChars, limitedBy: encoded.endIndex) ?? encoded.endIndex
+            let chunk = String(encoded[index..<end])
+            let out = try await shell("printf %s '\(chunk)' >> \(shellQuoted(b64Path))")
+            if out.lowercased().contains("no space") || out.lowercased().contains("permission denied") {
+                throw ADBError.syncFailed("base64 分片写入失败: \(out.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+            sent += chunk.count
+            progress(Double(sent) / Double(max(encoded.count, 1)) * 0.95)
+            index = end
+        }
+        log("base64 分片写完，在电视上解码…")
+        let out = try await shell("base64 -d \(shellQuoted(b64Path)) > \(shellQuoted(remotePath)) && rm -f \(shellQuoted(b64Path)) && echo DECODE_OK")
+        guard out.contains("DECODE_OK") else {
+            throw ADBError.syncFailed("电视上 base64 解码失败: \(out.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        progress(1)
+        try await verifyRemoteSize(remotePath: remotePath, expected: data.count, channel: "base64")
+    }
+
+    /// 推送后校验电视上文件大小与本地一致，不一致明确报错卡在哪。
+    private func verifyRemoteSize(remotePath: String, expected: Int, channel: String) async throws {
+        let out = try await shell("wc -c < \(shellQuoted(remotePath))")
+        let size = Int(out.trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
+        log("\(channel) 通道校验：电视文件 \(size) 字节，本地 \(expected) 字节")
+        guard size == expected else {
+            throw ADBError.syncFailed("\(channel) 推送后大小不一致（电视\(size)/本地\(expected)字节），文件可能不完整")
+        }
+    }
+
+    /// 用 ADB sync 协议把本地文件推到电视指定路径（流式分片，不整包拼内存）。
+    private func pushViaSync(data: Data, remotePath: String, progress: @escaping (Double) -> Void) async throws {
         let localID = allocateLocalID()
         var openPayload = Data("sync:".utf8)
         openPayload.append(0)
