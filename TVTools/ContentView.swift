@@ -489,16 +489,16 @@ final class TVViewModel: ObservableObject {
         return nil
     }
     /// 安装多路自动尝试（按成功率排序，日志写清每路结果）：
-    /// 0 预处理：关 verifier、放行非市场安装、清 TCL InstallConfig 黑名单
+    /// 0 预处理：放行非市场安装、清 TCL InstallConfig 黑名单
     /// 1 流式安装 shell:pm/cmd -S + 会话式（不落文件，绕 avc/目录权限）
     /// 2 推送落盘 + cp 到多候选路径逐个 pm install
     /// 3 调电视系统安装器 UI 装 /sdcard 里的 apk（用户在电视上点确认），轮询包出现
     func pushAndInstall(tempURL: URL, remotePath: String, setHomePackage: String?, expectedPackage: String? = nil) async throws {
-        _ = try? await client.shell("settings put global verifier_verify_adb_installs 0; settings put global package_verifier_enable 0; settings put global install_non_market_apps 1; settings put secure install_non_market_apps 1")
+        _ = try? await client.shell("settings put global install_non_market_apps 1; settings put secure install_non_market_apps 1")
         // TCL 安装黑名单清空（原工具同款 content update，非 TCL 电视上无此 provider，失败忽略）
         let tclClear = "content update --uri content://com.tcl.providers.config/InstallConfig --bind config_content:s:'{\"enable\":\"true\",\"strategies\":[{\"name\":\"safeStrategy\",\"enable\":\"true\",\"priority\":\"0\"},{\"name\":\"blackListStrategy\",\"enable\":\"true\",\"packages\":[],\"priority\":\"1\"}]}'"
         let tclOut = (try? await client.shell(tclClear)) ?? ""
-        appendLog("安装预处理完成（verifier 关/非市场放行/TCL 黑名单清理\(tclOut.isEmpty ? "" : ": \(tclOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))")）")
+        appendLog("安装预处理完成（非市场放行/TCL 黑名单清理\(tclOut.isEmpty ? "" : ": \(tclOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))")）")
         var out = ""
         // 路 1：流式安装
         progress = 0
