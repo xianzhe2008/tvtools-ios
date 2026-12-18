@@ -482,42 +482,88 @@ final class TVViewModel: ObservableObject {
         appendLog("电视上没探到可写目录（探测输出: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))），改走流式安装")
         return nil
     }
+    /// 安装多路自动尝试（按成功率排序，日志写清每路结果）：
+    /// 0 预处理：关 verifier、放行非市场安装、清 TCL InstallConfig 黑名单
+    /// 1 流式安装 shell:pm/cmd -S + 会话式（不落文件，绕 avc/目录权限）
+    /// 2 推送落盘 + cp 到多候选路径逐个 pm install
+    /// 3 调电视系统安装器 UI 装 /sdcard 里的 apk（用户在电视上点确认），轮询包出现
     func pushAndInstall(tempURL: URL, remotePath: String, setHomePackage: String?, expectedPackage: String? = nil) async throws {
-        _ = try? await client.shell("settings put global verifier_verify_adb_installs 0; settings put global package_verifier_enable 0")
+        _ = try? await client.shell("settings put global verifier_verify_adb_installs 0; settings put global package_verifier_enable 0; settings put global install_non_market_apps 1; settings put secure install_non_market_apps 1")
+        // TCL 安装黑名单清空（原工具同款 content update，非 TCL 电视上无此 provider，失败忽略）
+        let tclClear = "content update --uri content://com.tcl.providers.config/InstallConfig --bind config_content:s:'{\"enable\":\"true\",\"strategies\":[{\"name\":\"safeStrategy\",\"enable\":\"true\",\"priority\":\"0\"},{\"name\":\"blackListStrategy\",\"enable\":\"true\",\"packages\":[],\"priority\":\"1\"}]}'"
+        let tclOut = (try? await client.shell(tclClear)) ?? ""
+        appendLog("安装预处理完成（verifier 关/非市场放行/TCL 黑名单清理\(tclOut.isEmpty ? "" : ": \(tclOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))")）")
         var out = ""
-        if let dir = await probeWritableDir() {
+        // 路 1：流式安装
+        progress = 0
+        out = try await client.streamInstall(localURL: tempURL) { [weak self] f in
+            Task { @MainActor in self?.updateProgress(f) }
+        }
+        appendLog("路1 流式安装结果: \(out.isEmpty ? "(无输出)" : out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
+        // 路 2：推送落盘 + cp 多路径 + pm install
+        var pushedPath: String? = nil
+        if !out.contains("Success"), let dir = await probeWritableDir() {
             let target = "\(dir)/\(tempURL.lastPathComponent)"
             do {
+                progress = 0
                 try await client.pushFile(localURL: tempURL, remotePath: target) { [weak self] f in
                     Task { @MainActor in self?.updateProgress(f) }
                 }
-                appendLog("推送完成，安装中…电视弹确认框就用遥控器点继续")
-                out = try await client.shell("pm install -r -t \(shellQuote(target))")
-                if !out.contains("Success") {
-                    appendLog("落盘安装未成功（\(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))），改走流式安装")
+                pushedPath = target
+                appendLog("路2 推送完成: \(target)，逐路径试装（电视弹确认框就用遥控器点继续）")
+                let fileName = tempURL.lastPathComponent
+                var candidates = [target]
+                for destDir in ["/data/local/tmp", "/storage/emulated/0/Download", "/mnt/sdcard/Download", "/data/media/0/Download"] {
+                    let dest = "\(destDir)/\(fileName)"
+                    if dest == target { continue }
+                    let cpOut = (try? await client.shell("cp \(shellQuote(target)) \(shellQuote(dest)) && echo CP_OK || echo CP_FAIL")) ?? ""
+                    appendLog("cp 到 \(dest): \(cpOut.contains("CP_OK") ? "成功" : "失败 \(cpOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))")")
+                    if cpOut.contains("CP_OK") { candidates.append(dest) }
+                }
+                for path in candidates {
+                    out = (try? await client.shell("pm install -r -t \(shellQuote(path))")) ?? ""
+                    appendLog("pm install \(path): \(out.isEmpty ? "(无输出)" : out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))")
+                    if out.contains("Success") { break }
+                    out = (try? await client.shell("cmd package install -r -t --user 0 \(shellQuote(path))")) ?? ""
+                    appendLog("cmd package install \(path): \(out.isEmpty ? "(无输出)" : out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))")
+                    if out.contains("Success") { break }
                 }
             } catch {
-                appendLog("推送到 \(target) 失败（\(error.localizedDescription)），改走流式安装")
+                appendLog("路2 推送失败（\(error.localizedDescription)）")
             }
         }
-        if !out.contains("Success") {
-            progress = 0
-            out = try await client.streamInstall(localURL: tempURL) { [weak self] f in
-                Task { @MainActor in self?.updateProgress(f) }
+        // 路 3：系统安装器 UI（需已落盘文件 + 知道包名轮询确认）
+        if !out.contains("Success"), let pushedPath {
+            appendLog("路3 调电视系统安装器: \(pushedPath)，请在电视上用遥控器点「安装/继续」")
+            let intent = "am start -a android.intent.action.VIEW -d \(shellQuote("file://\(pushedPath)")) -t application/vnd.android.package-archive"
+            let intentOut = (try? await client.shell(intent)) ?? ""
+            appendLog("安装器调起: \(intentOut.isEmpty ? "(无输出)" : intentOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))")
+            if let pkg = expectedPackage ?? setHomePackage {
+                for _ in 0..<30 {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    let path = (try? await client.shell("pm path \(pkg)")) ?? ""
+                    if path.contains("package:") {
+                        out = "Success（电视安装器）"
+                        appendLog("路3 成功：\(pkg) 已装到电视")
+                        break
+                    }
+                }
+                if !out.contains("Success") { appendLog("路3 等了 60 秒没等到 \(pkg) 装好（电视上可能没点确认，或安装器被 TCL 拦）") }
+            } else {
+                appendLog("路3 已调起安装器，但不知道包名无法自动确认，请在电视上点完安装后回应用页刷新看")
             }
-            appendLog("流式安装输出: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
         }
         appendLog("安装结果: \(out.isEmpty ? "(无输出)" : out)")
         guard out.contains("Success") else {
-            throw ADBError.syncFailed("所有安装通道都试过了，安装器最后回复: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
+            throw ADBError.syncFailed("流式/落盘/安装器三路都试过了，安装器最后回复: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))。下一步：确认电视已开「允许安装未知应用」，或把这段日志截图发开发者并注明品牌型号和安卓版本")
         }
-        if out.contains("Success"), let pkg = expectedPackage ?? setHomePackage {
+        if let pkg = expectedPackage ?? setHomePackage {
             let path = try await client.shell("pm path \(pkg)")
             appendLog(path.contains("package:")
                 ? "验证通过：\(pkg) 已装到电视（\(path.trimmingCharacters(in: .whitespacesAndNewlines))）"
                 : "警告：安装报 Success 但电视上查不到 \(pkg)，可能被 TCL 拦截，请在电视上确认")
         }
-        if let pkg = setHomePackage, out.contains("Success") {
+        if let pkg = setHomePackage {
             await setupDesktop(package: pkg)
         }
         loadPackages()
