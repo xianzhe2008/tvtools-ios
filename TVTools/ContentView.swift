@@ -54,6 +54,7 @@ final class TVViewModel: ObservableObject {
         guard !host.isEmpty else { appendLog("先填电视 IP，或点扫描找电视"); return }
         ipAddress = host
         UserDefaults.standard.set(host, forKey: "tv_ip")
+        appendLog("点连接 \(host):5555，开始…")
         isBusy = true
         status = "连接中…电视弹授权框就用遥控器点允许"
         Task {
@@ -717,6 +718,51 @@ struct TabBarGlass: ViewModifier {
     }
 }
 
+// MARK: - 启动动画（蓝紫电视图标 + 极光光晕，约1秒）
+struct SplashView: View {
+    @State private var appeared = false
+    var body: some View {
+        ZStack {
+            DS.ink.ignoresSafeArea()
+            RadialGradient(colors: [.blue.opacity(0.45), .clear], center: .center, startRadius: 10, endRadius: 340)
+                .ignoresSafeArea()
+                .scaleEffect(appeared ? 1.15 : 0.7)
+                .opacity(appeared ? 1 : 0.3)
+            RadialGradient(colors: [.purple.opacity(0.35), .clear], center: .bottom, startRadius: 10, endRadius: 420)
+                .ignoresSafeArea()
+            VStack(spacing: 18) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 30, style: .continuous)
+                        .fill(LinearGradient(colors: [.blue, .purple],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: 112, height: 112)
+                        .overlay(RoundedRectangle(cornerRadius: 30, style: .continuous)
+                            .stroke(.white.opacity(0.4), lineWidth: 1))
+                        .shadow(color: .purple.opacity(0.65), radius: 34, y: 12)
+                    Image(systemName: "tv.fill")
+                        .font(.system(size: 52, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .scaleEffect(appeared ? 1 : 0.72)
+                .opacity(appeared ? 1 : 0)
+                VStack(spacing: 6) {
+                    Text("TV桌面工具")
+                        .font(.system(size: 30, weight: .bold)).tracking(-0.5)
+                        .foregroundStyle(.white)
+                    Text("开发者：贤哲")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .offset(y: appeared ? 0 : 14)
+                .opacity(appeared ? 1 : 0)
+            }
+        }
+        .onAppear {
+            withAnimation(.spring(response: 0.55, dampingFraction: 0.78)) { appeared = true }
+        }
+    }
+}
+
 // MARK: - 主界面
 struct ContentView: View {
     @StateObject private var vm = TVViewModel()
@@ -727,6 +773,7 @@ struct ContentView: View {
     @State private var pendingCatalog: (CatalogApp, Bool)?
     @State private var showBatchConfirm = false
     @State private var showRestoreConfirm = false
+    @State private var showSplash = true
 
     var body: some View {
         ZStack {
@@ -742,6 +789,17 @@ struct ContentView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 tabBar
+            }
+            if showSplash {
+                SplashView()
+                    .transition(.opacity)
+                    .zIndex(10)
+            }
+        }
+        .onAppear {
+            // 启动动画约1秒后优雅淡出，不拖沓
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.05) {
+                withAnimation(.easeOut(duration: 0.35)) { showSplash = false }
             }
         }
         .preferredColorScheme(.dark)

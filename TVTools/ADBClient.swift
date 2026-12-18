@@ -136,6 +136,7 @@ final class ADBClient {
             log("TCP 已建立，等电视 ADB 响应…")
             startReceiveLoop(conn: conn, generation: gen)
 
+            log("读取/生成 RSA 密钥（Keychain）…")
             let key = try ADBKey()
             log("RSA 密钥就绪，发送 CNXN 握手")
             var hello = Data("host::".utf8)
