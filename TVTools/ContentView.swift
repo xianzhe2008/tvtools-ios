@@ -35,9 +35,21 @@ final class TVViewModel: ObservableObject {
         if searchText.isEmpty { return packages }
         return packages.filter { $0.localizedCaseInsensitiveContains(searchText) || PackageInfo.meta(for: $0).name.contains(searchText) }
     }
-    func appendLog(_ text: String) { log += text.hasSuffix("\n") ? text : text + "\n" }
+    func appendLog(_ text: String) {
+        log += text.hasSuffix("\n") ? text : text + "\n"
+        // 日志封顶，防长时间运行撑爆内存；保留尾部便于截图看最近步骤
+        if log.count > 60_000 { log = String(log.suffix(40_000)) }
+    }
+
+    init() {
+        // ADB 连接每一步进 App 内日志区，闪退/卡住都能截图定位
+        client.setLogHandler { [weak self] line in
+            Task { @MainActor in self?.appendLog(line) }
+        }
+    }
 
     func connect(to hostInput: String? = nil) {
+        guard !isBusy else { appendLog("正在连接中，别重复点，等日志出结果"); return }
         let host = (hostInput ?? ipAddress).trimmingCharacters(in: .whitespaces)
         guard !host.isEmpty else { appendLog("先填电视 IP，或点扫描找电视"); return }
         ipAddress = host
@@ -112,11 +124,14 @@ final class TVViewModel: ObservableObject {
         defer { freeifaddrs(ifaddr) }
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let p = ptr {
-            let name = String(cString: p.pointee.ifa_name)
-            if name == "en0", p.pointee.ifa_addr.pointee.sa_family == UInt8(AF_INET) {
-                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                getnameinfo(p.pointee.ifa_addr, socklen_t(p.pointee.ifa_addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
-                addr = String(cString: host)
+            // ifa_addr 可能为 nil，旧版直接解引用会崩
+            if let ifaAddr = p.pointee.ifa_addr {
+                let name = String(cString: p.pointee.ifa_name)
+                if name == "en0", ifaAddr.pointee.sa_family == UInt8(AF_INET) {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    getnameinfo(ifaAddr, socklen_t(ifaAddr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
+                    addr = String(cString: host)
+                }
             }
             ptr = p.pointee.ifa_next
         }
@@ -125,9 +140,15 @@ final class TVViewModel: ObservableObject {
     static func probe(_ host: String) async -> Bool {
         await withCheckedContinuation { cont in
             let conn = NWConnection(host: NWEndpoint.Host(host), port: 5555, using: .tcp)
+            // 状态回调与超时在不同队列竞态，旧版 done 无锁可重复 resume 直接崩
+            let finishLock = NSLock()
             var done = false
             let finish: (Bool) -> Void = { ok in
-                if !done { done = true; conn.cancel(); cont.resume(returning: ok) }
+                finishLock.lock()
+                let first = !done
+                done = true
+                finishLock.unlock()
+                if first { conn.cancel(); cont.resume(returning: ok) }
             }
             conn.stateUpdateHandler = { state in
                 switch state {
@@ -261,7 +282,8 @@ final class TVViewModel: ObservableObject {
         appendLog("拉取\(title)清单（来源: 原工具云端）…")
         Task {
             do {
-                let (data, _) = try await URLSession.shared.data(from: URL(string: urlStr)!)
+                guard let url = URL(string: urlStr) else { throw URLError(.badURL) }
+                let (data, _) = try await URLSession.shared.data(from: url)
                 let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
                 let apps = (obj?["apps"] as? [[String: Any]]) ?? []
                 catalog = apps.map { a in
@@ -281,7 +303,8 @@ final class TVViewModel: ObservableObject {
         appendLog("下载 \(app.name) …")
         Task {
             do {
-                let (data, _) = try await URLSession.shared.data(from: URL(string: app.url)!)
+                guard let url = URL(string: app.url) else { throw URLError(.badURL) }
+                let (data, _) = try await URLSession.shared.data(from: url)
                 let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(app.package).apk")
                 try data.write(to: tempURL)
                 appendLog("下载完成 \(data.count / 1024)KB，推送到电视…")
@@ -837,6 +860,8 @@ struct ContentView: View {
                             .overlay(RoundedRectangle(cornerRadius: 19, style: .continuous).stroke(.white.opacity(0.12), lineWidth: 0.8))
                         }
                         .buttonStyle(Pressable())
+                        .disabled(vm.isBusy)
+                        .opacity(vm.isBusy ? 0.5 : 1)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                     Text("路由器开了设备隔离/访客网络则连不上。仅无线调试 TLS 的电视暂连不了。")

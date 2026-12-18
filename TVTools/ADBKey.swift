@@ -41,6 +41,9 @@ final class ADBKey {
 
     /// 对 AUTH token（20 字节 SHA1 摘要）做 PKCS#1 v1.5 SHA1 签名。
     func sign(token: Data) throws -> Data {
+        guard token.count == 20 else {
+            throw ADBKeyError.signFailed("token 长度异常（\(token.count)字节，应为20）")
+        }
         var error: Unmanaged<CFError>?
         guard let sig = SecKeyCreateSignature(
             privateKey,
@@ -90,7 +93,7 @@ final class ADBKey {
         func readInteger() throws -> Data {
             guard try readByte() == 0x02 else { throw ADBKeyError.parseFailed }
             let length = try readLength()
-            guard offset + length <= der.count else { throw ADBKeyError.parseFailed }
+            guard length >= 0, length <= der.count, offset <= der.count - length else { throw ADBKeyError.parseFailed }
             let value = der.subdata(in: offset..<(offset + length))
             offset += length
             return value
@@ -103,6 +106,7 @@ final class ADBKey {
             modulus.removeFirst()
         }
         let exponentData = try readInteger()
+        guard !exponentData.isEmpty, exponentData.count <= 4 else { throw ADBKeyError.parseFailed }
         var exponent: UInt32 = 0
         for byte in exponentData {
             exponent = (exponent << 8) | UInt32(byte)
