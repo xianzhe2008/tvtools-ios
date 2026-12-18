@@ -1132,7 +1132,15 @@ struct ContentView: View {
                     .buttonStyle(Pressable())
                 }
                 panel {
-                    SectionHeader(title: "关于 v3.2")
+                    SectionHeader(title: "关于")
+                    HStack(spacing: 12) {
+                        IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                            Text("版本 3.2 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                        }
+                        Spacer()
+                    }
                     Text("tvOS 影院风界面 · 液态玻璃 · 极光底色 · 悬浮胶囊标签栏 · 局域网扫描 · 设备识别 · 371 条预装包中文对照与删除建议 · 云端桌面/应用/游戏厅 · 一键换 Aerial 桌面 · 圆形遥控盘 · 电视截图。Aerial 为开源 MIT 项目，借鉴设计不复制代码。云端清单来源为原工具接口。")
                         .font(.caption).foregroundStyle(.white.opacity(0.55))
                 }
