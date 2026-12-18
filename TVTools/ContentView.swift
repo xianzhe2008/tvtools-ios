@@ -221,7 +221,7 @@ final class TVViewModel: ObservableObject {
     static func brandTip(_ kind: String) -> String {
         switch kind {
         case "小米/Redmi": return "装应用时电视可能弹 USB 安装确认，遥控器点继续；原厂桌面千万别删。"
-        case "TCL/雷鸟": return "这家固件常拒 sync、目录权限紧，已自动走探测目录/流式安装兜底。"
+        case "TCL/雷鸟": return "这家固件有安装开关，安装前 App 会自动打开并回读；若仍被拦，去电视设置→系统/安全（或应用）里开「允许安装未知应用/未知来源」，没有这一项就把日志发开发者。"
         case "海信/Vidda": return "若安装被拦，去电视设置里开未知来源/开发者选项再试。"
         case "创维/酷开": return "酷开系统装第三方桌面后，记得在设置里把默认桌面切过去并选始终。"
         case "华为/荣耀": return "鸿蒙电视 ADB 入口在开发者选项，安装确认弹窗别漏点。"
@@ -493,12 +493,49 @@ final class TVViewModel: ObservableObject {
     /// 1 流式安装 shell:pm/cmd -S + 会话式（不落文件，绕 avc/目录权限）
     /// 2 推送落盘 + cp 到多候选路径逐个 pm install
     /// 3 调电视系统安装器 UI 装 /sdcard 里的 apk（用户在电视上点确认），轮询包出现
-    func pushAndInstall(tempURL: URL, remotePath: String, setHomePackage: String?, expectedPackage: String? = nil) async throws {
-        _ = try? await client.shell("settings put global install_non_market_apps 1; settings put secure install_non_market_apps 1")
+    /// 安装前解锁：TCL/雷鸟固件魔改了 pm，读系统属性 persist.tcl.debug.installapk，
+    /// 为 0 就打印 Get install_switch_flag: 0 并拒绝一切 pm/会话安装（实机与公开反编译一致）；
+    /// 系统安装器另受 persist.tcl.installapk.enable 控制。settings 里的 install_switch_flag
+    /// 不是 pm 的读取来源，写了无效，所以这里只写属性并回读验证，每步结果进日志。
+    func unlockInstallSwitch() async {
+        func prop(_ key: String) async -> String {
+            let out = (try? await client.shell("getprop \(key)")) ?? ""
+            let v = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            return v.isEmpty ? "(空)" : v
+        }
+        let keys = ["persist.tcl.debug.installapk", "persist.tcl.installapk.enable"]
+        var before: [String] = []
+        for k in keys { before.append(await prop(k)) }
+        appendLog("安装开关检查：pm开关=\(before[0])，安装器开关=\(before[1])（1=已开）")
+        _ = try? await client.shell("settings put global install_non_market_apps 1; settings put secure install_non_market_apps 1; settings put system install_non_market_apps 1")
+        if before.contains(where: { $0 != "1" }) {
+            let direct = (try? await client.shell("setprop persist.tcl.debug.installapk 1; setprop persist.tcl.installapk.enable 1; echo SETPROP_DONE")) ?? ""
+            appendLog("直写安装开关：\(direct.contains("SETPROP_DONE") ? "命令已执行" : "无回显 \(direct.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))")")
+            var now: [String] = []
+            for k in keys { now.append(await prop(k)) }
+            appendLog("直写后回读：pm开关=\(now[0])，安装器开关=\(now[1])")
+            if now.contains(where: { $0 != "1" }) {
+                // 老 TCL 固件 shell 写 persist 属性会被拒，tclsu 是其自带提权入口（do 后跟命令）
+                let su = (try? await client.shell("tclsu do setprop persist.tcl.debug.installapk 1; tclsu do setprop persist.tcl.installapk.enable 1; echo TCLSU_DONE")) ?? ""
+                appendLog("tclsu 提权写开关：\(su.contains("TCLSU_DONE") ? "命令已执行" : "无回显")\(su.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "（\(su.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))）")")
+                now = []
+                for k in keys { now.append(await prop(k)) }
+                appendLog("tclsu 后回读：pm开关=\(now[0])，安装器开关=\(now[1])")
+            }
+            if now[0] != "1" {
+                appendLog("⚠ pm 安装开关仍未打开，pm/流式安装大概率被电视拒绝。手动开法：电视设置→系统/安全（或应用）→允许安装未知应用/未知来源；若设置里没有这一项，说明这台固件没给普通入口，把本段日志截图发开发者。")
+            } else {
+                appendLog("✅ TCL 安装开关已打开，继续安装")
+            }
+        }
         // TCL 安装黑名单清空（原工具同款 content update，非 TCL 电视上无此 provider，失败忽略）
+        let query = (try? await client.shell("content query --uri content://com.tcl.providers.config/InstallConfig --projection config_content")) ?? ""
         let tclClear = "content update --uri content://com.tcl.providers.config/InstallConfig --bind config_content:s:'{\"enable\":\"true\",\"strategies\":[{\"name\":\"safeStrategy\",\"enable\":\"true\",\"priority\":\"0\"},{\"name\":\"blackListStrategy\",\"enable\":\"true\",\"packages\":[],\"priority\":\"1\"}]}'"
         let tclOut = (try? await client.shell(tclClear)) ?? ""
-        appendLog("安装预处理完成（非市场放行/TCL 黑名单清理\(tclOut.isEmpty ? "" : ": \(tclOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))")）")
+        appendLog("TCL 黑名单清理：查询\(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "无结果" : "有配置")，更新\(tclOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "无回显" : String(tclOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80)))")
+    }
+    func pushAndInstall(tempURL: URL, remotePath: String, setHomePackage: String?, expectedPackage: String? = nil) async throws {
+        await unlockInstallSwitch()
         var out = ""
         // 路 1：流式安装
         progress = 0
@@ -581,7 +618,7 @@ final class TVViewModel: ObservableObject {
         }
         appendLog("安装结果: \(out.isEmpty ? "(无输出)" : out)")
         guard out.contains("Success") else {
-            throw ADBError.syncFailed("流式/落盘/安装器三路都试过了，安装器最后回复: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))。下一步：确认电视已开「允许安装未知应用」，或把这段日志截图发开发者并注明品牌型号和安卓版本")
+            throw ADBError.syncFailed("流式/落盘/安装器三路都试过了，安装器最后回复: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))。下一步：看日志里「安装开关回读」是否为 1；不是 1 就去电视设置→系统/安全（或应用）开「允许安装未知应用/未知来源」，没有这一项把日志截图发开发者并注明品牌型号和安卓版本")
         }
         if let pkg = expectedPackage ?? setHomePackage {
             let path = try await client.shell("pm path \(pkg)")
@@ -1302,7 +1339,7 @@ struct ContentView: View {
                 panel {
                     SectionHeader(title: "分品牌开 ADB", subtitle: "电视上先打开网络调试")
                     brandRow("小米 / Redmi", "设置→关于→连按产品型号进开发者模式→账号与安全→开 ADB 调试和安装未知应用", [.orange, .red])
-                    brandRow("TCL / 雷鸟", "设置→关于→本机信息→遥控上下左右→更多里开 ADB", [.red, .pink])
+                    brandRow("TCL / 雷鸟", "设置→关于→本机信息→遥控上下左右→更多里开 ADB；安装被拦时再到设置→系统/安全开允许安装未知应用", [.red, .pink])
                     brandRow("海信 / Vidda", "设置→关于→连按版本号开开发者模式→开 ADB；工厂菜单只改指定项", [.teal, .blue])
                     brandRow("创维 / 酷开", "设置→关于→连按版本号→开发者选项→开 ADB 调试", [.green, .teal])
                     brandRow("长虹", "设置→关于→连按版本号→开发者选项→开网络调试", [.orange, .yellow])
@@ -1831,7 +1868,7 @@ struct ContentView: View {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 3.3.5 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 3.4.1 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }
