@@ -2,340 +2,189 @@ import SwiftUI
 import UniformTypeIdentifiers
 import Network
 
-// MARK: - Liquid Glass 辅助（iOS 26+ 真玻璃，低版本材质回退）
-struct GlassCard: ViewModifier {
-    var radius: CGFloat = 22
+
+// MARK: - v3 设计系统（tvOS 影院感 + 液态玻璃）
+enum DS {
+    static let ink = Color(red: 0.02, green: 0.02, blue: 0.05)
+    static let cardRadius: CGFloat = 26
+    static func hueGradient(_ seed: String) -> LinearGradient {
+        let palettes: [[Color]] = [
+            [.blue, .cyan], [.purple, .pink], [.orange, .red], [.green, .mint],
+            [.indigo, .purple], [.teal, .green], [.pink, .orange], [.cyan, .blue],
+            [.yellow, .orange], [.mint, .teal]
+        ]
+        let idx = abs(seed.unicodeScalars.reduce(0) { $0 + Int($1.value) }) % palettes.count
+        return LinearGradient(colors: palettes[idx], startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+}
+
+struct AuroraBackground: View {
+    @State private var drift = false
+    var body: some View {
+        ZStack {
+            DS.ink
+            MeshGradient(width: 3, height: 3, points: [
+                [0, 0], [0.5, 0], [1, 0],
+                [0, 0.5], [drift ? 0.62 : 0.38, 0.45], [1, 0.5],
+                [0, 1], [0.5, 1], [1, 1]
+            ], colors: [
+                Color(red: 0.05, green: 0.10, blue: 0.35), Color(red: 0.16, green: 0.05, blue: 0.38), Color(red: 0.02, green: 0.16, blue: 0.30),
+                Color(red: 0.10, green: 0.04, blue: 0.28), Color(red: 0.05, green: 0.22, blue: 0.42), Color(red: 0.28, green: 0.06, blue: 0.30),
+                Color(red: 0.02, green: 0.03, blue: 0.10), Color(red: 0.04, green: 0.10, blue: 0.22), Color(red: 0.02, green: 0.02, blue: 0.06)
+            ])
+            .opacity(0.85)
+            RadialGradient(colors: [.cyan.opacity(0.20), .clear], center: .topTrailing, startRadius: 0, endRadius: 420)
+            RadialGradient(colors: [.purple.opacity(0.18), .clear], center: .bottomLeading, startRadius: 0, endRadius: 460)
+        }
+        .ignoresSafeArea()
+        .onAppear { withAnimation(.easeInOut(duration: 9).repeatForever(autoreverses: true)) { drift = true } }
+    }
+}
+
+struct GlassPanel: ViewModifier {
+    var radius: CGFloat = DS.cardRadius
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: radius))
+            content
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .stroke(LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.05)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8))
+                .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
         } else {
-            content.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius))
-                .overlay(RoundedRectangle(cornerRadius: radius).stroke(.white.opacity(0.18), lineWidth: 1))
+            content
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).stroke(.white.opacity(0.18), lineWidth: 0.8))
+                .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
         }
     }
 }
-extension View { func glassCard(_ r: CGFloat = 22) -> some View { modifier(GlassCard(radius: r)) } }
+extension View { func glassPanel(_ r: CGFloat = DS.cardRadius) -> some View { modifier(GlassPanel(radius: r)) } }
 
-@MainActor
-final class TVViewModel: ObservableObject {
-    @Published var ipAddress = UserDefaults.standard.string(forKey: "tv_ip") ?? ""
-    @Published var status = "未连接"
-    @Published var isConnected = false
-    @Published var isBusy = false
-    @Published var log = ""
-    @Published var command = ""
-    @Published var packages: [String] = []
-    @Published var disabledPackages: [String] = []
-    @Published var searchText = ""
-    @Published var deviceInfo: [(String, String)] = []
-    @Published var foundTVs: [String] = []
-    @Published var scanning = false
-    @Published var catalog: [CatalogApp] = []
-    @Published var catalogTitle = ""
-    @Published var screenshot: UIImage?
-    @Published var progress: Double = 0
-    let client = ADBClient()
-    static let cloudBase = "https://tvdesktop-tools.app.workbuddy.host/"
-    static let shareCode = "AYDOJGBW5N"
-
-    var filteredPackages: [String] {
-        if searchText.isEmpty { return packages }
-        return packages.filter { $0.localizedCaseInsensitiveContains(searchText) || PackageInfo.meta(for: $0).name.contains(searchText) }
-    }
-    func appendLog(_ text: String) { log += text.hasSuffix("\n") ? text : text + "\n" }
-
-    func connect(to hostInput: String? = nil) {
-        let host = (hostInput ?? ipAddress).trimmingCharacters(in: .whitespaces)
-        guard !host.isEmpty else { appendLog("先填电视 IP，或点扫描找电视"); return }
-        ipAddress = host
-        UserDefaults.standard.set(host, forKey: "tv_ip")
-        isBusy = true
-        status = "连接中…电视弹授权框就用遥控器点允许"
-        Task {
-            do {
-                try await client.connect(host: host)
-                isConnected = true
-                status = "已连接 \(host):5555"
-                appendLog("连接成功 \(client.deviceBanner)")
-                await loadDeviceInfo()
-            } catch {
-                isConnected = false; status = "连接失败"
-                appendLog("连接失败: \(error.localizedDescription)")
-            }
-            isBusy = false
-        }
-    }
-    func disconnect() {
-        client.disconnect(); isConnected = false; status = "未连接"
-        appendLog("已断开。用完记得在电视上关网络调试。")
-    }
-    func loadDeviceInfo() async {
-        let props = [("品牌","ro.product.brand"),("型号","ro.product.model"),("设备","ro.product.device"),
-                     ("Android","ro.build.version.release"),("SDK","ro.build.version.sdk"),
-                     ("固件","ro.build.display.id"),("CPU","ro.product.cpu.abi")]
-        var rows: [(String,String)] = []
-        for (label, key) in props {
-            if let v = try? await client.shell("getprop \(key)") {
-                let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !t.isEmpty { rows.append((label, t)) }
-            }
-        }
-        if let home = try? await client.shell("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME") {
-            rows.append(("当前桌面", home.trimmingCharacters(in: .whitespacesAndNewlines)))
-        }
-        if let df = try? await client.shell("df -h /data | tail -1") {
-            rows.append(("存储", df.trimmingCharacters(in: .whitespacesAndNewlines)))
-        }
-        deviceInfo = rows
-    }
-    // 局域网扫描 5555
-    func scanLAN() {
-        scanning = true; foundTVs = []
-        appendLog("扫描局域网电视（5555 端口）…")
-        Task {
-            guard let local = Self.localIP() else {
-                appendLog("拿不到手机局域网 IP，先连 Wi-Fi"); scanning = false; return
-            }
-            let prefix = local.split(separator: ".").prefix(3).joined(separator: ".")
-            appendLog("本机 \(local)，扫描 \(prefix).1-254")
-            var found: [String] = []
-            await withTaskGroup(of: String?.self) { group in
-                for i in 1...254 {
-                    let host = "\(prefix).\(i)"
-                    if host == local { continue }
-                    group.addTask { await Self.probe(host) ? host : nil }
-                }
-                for await r in group { if let r { found.append(r) } }
-            }
-            foundTVs = found.sorted()
-            appendLog(found.isEmpty ? "没扫到开着 ADB 的电视：确认电视已开网络调试、同一 Wi-Fi、路由器没开设备隔离" : "扫到: \(foundTVs.joined(separator: ", "))")
-            scanning = false
-        }
-    }
-    static func localIP() -> String? {
-        var addr: String?
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
-        defer { freeifaddrs(ifaddr) }
-        var ptr: UnsafeMutablePointer<ifaddrs>? = first
-        while let p = ptr {
-            let name = String(cString: p.pointee.ifa_name)
-            if name == "en0", p.pointee.ifa_addr.pointee.sa_family == UInt8(AF_INET) {
-                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                getnameinfo(p.pointee.ifa_addr, socklen_t(p.pointee.ifa_addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
-                addr = String(cString: host)
-            }
-            ptr = p.pointee.ifa_next
-        }
-        return addr
-    }
-    static func probe(_ host: String) async -> Bool {
-        await withCheckedContinuation { cont in
-            let conn = NWConnection(host: NWEndpoint.Host(host), port: 5555, using: .tcp)
-            var done = false
-            let finish: (Bool) -> Void = { ok in
-                if !done { done = true; conn.cancel(); cont.resume(returning: ok) }
-            }
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready: finish(true)
-                case .failed, .cancelled: finish(false)
-                default: break
-                }
-            }
-            conn.start(queue: .global())
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.45) { finish(false) }
-        }
-    }
-    func runCommand() {
-        let cmd = command.trimmingCharacters(in: .whitespaces)
-        guard !cmd.isEmpty else { return }
-        shellLogged(cmd)
-    }
-    func shellLogged(_ cmd: String, label: String? = nil) {
-        isBusy = true; appendLog("$ \(cmd)")
-        Task {
-            do {
-                let out = try await client.shell(cmd)
-                appendLog((label.map { $0 + ": " } ?? "") + (out.isEmpty ? "(无输出)" : out))
-            } catch { appendLog("失败: \(error.localizedDescription)") }
-            isBusy = false
-        }
-    }
-    func loadPackages() {
-        isBusy = true
-        Task {
-            do {
-                let out = try await client.shell("pm list packages")
-                packages = out.split(separator: "\n").map { $0.replacingOccurrences(of: "package:", with: "").trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.sorted()
-                let dis = try await client.shell("pm list packages -d")
-                disabledPackages = dis.split(separator: "\n").map { $0.replacingOccurrences(of: "package:", with: "").trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.sorted()
-                appendLog("共 \(packages.count) 个包，已停用 \(disabledPackages.count) 个")
-            } catch { appendLog("列包失败: \(error.localizedDescription)") }
-            isBusy = false
-        }
-    }
-    func packageAction(_ pkg: String, _ action: String) {
-        let cmd: String
-        switch action {
-        case "disable": cmd = "pm disable-user --user 0 \(pkg)"
-        case "enable": cmd = "pm enable \(pkg)"
-        case "uninstall": cmd = "pm uninstall --user 0 \(pkg)"
-        case "restore": cmd = "cmd package install-existing --user 0 \(pkg)"
-        case "launch": cmd = "monkey -p \(pkg) -c android.intent.category.LAUNCHER 1"
-        case "clear": cmd = "pm clear \(pkg)"
-        default: return
-        }
-        isBusy = true; appendLog("$ \(cmd)")
-        Task {
-            do {
-                let out = try await client.shell(cmd)
-                appendLog("\(pkg) \(action): \(out.isEmpty ? "(无输出)" : out)")
-                if action != "launch" { loadPackages() }
-            } catch { appendLog("失败: \(error.localizedDescription)") }
-            isBusy = false
-        }
-        if action == "launch" || action == "clear" { /* loadPackages not needed */ }
-    }
-    func restoreAllDesktops() {
-        shellLogged("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME", label: "桌面候选")
-    }
-    func keyEvent(_ code: Int, _ name: String) {
-        Task { _ = try? await client.shell("input keyevent \(code)"); appendLog("遥控: \(name)") }
-    }
-    func takeScreenshot() {
-        isBusy = true
-        Task {
-            do {
-                _ = try await client.shell("screencap -p /data/local/tmp/tvshot.png")
-                let data = try await client.pullFile(remotePath: "/data/local/tmp/tvshot.png")
-                screenshot = UIImage(data: data)
-                appendLog("截图已拉回 \(data.count / 1024)KB")
-            } catch { appendLog("截图失败: \(error.localizedDescription)") }
-            isBusy = false
-        }
-    }
-    func installAPK(url: URL, setHomePackage: String? = nil) {
-        isBusy = true
-        let fileName = url.lastPathComponent
-        let remotePath = "/data/local/tmp/\(fileName)"
-        appendLog("推送 \(fileName) …")
-        Task {
-            let accessing = url.startAccessingSecurityScopedResource()
-            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
-                try? FileManager.default.removeItem(at: tempURL)
-                try FileManager.default.copyItem(at: url, to: tempURL)
-                try await pushAndInstall(tempURL: tempURL, remotePath: remotePath, setHomePackage: setHomePackage)
-            } catch { appendLog("安装失败: \(error.localizedDescription)") }
-            isBusy = false; progress = 0
-        }
-    }
-    func pushAndInstall(tempURL: URL, remotePath: String, setHomePackage: String?) async throws {
-        try await client.pushFile(localURL: tempURL, remotePath: remotePath) { [weak self] f in
-            Task { @MainActor in self?.progress = f }
-        }
-        appendLog("推送完成，安装中…电视弹确认框就用遥控器点继续")
-        _ = try? await client.shell("settings put global verifier_verify_adb_installs 0")
-        let out = try await client.shell("pm install -r \(remotePath)")
-        appendLog("安装结果: \(out.isEmpty ? "(无输出)" : out)")
-        if let pkg = setHomePackage, out.contains("Success") {
-            await setupDesktop(package: pkg)
-        }
-        loadPackages()
-    }
-    func setupDesktop(package pkg: String) async {
-        appendLog("设置桌面 \(pkg) …")
-        let cmds = [
-            "pm grant \(pkg) android.permission.WRITE_SECURE_SETTINGS",
-            "appops set \(pkg) SYSTEM_ALERT_WINDOW allow",
-            "cmd package set-home-activity --user 0 \(pkg)/.MainActivity",
-            "am start -n \(pkg)/.MainActivity",
-            "input keyevent 3",
-        ]
-        for c in cmds {
-            let out = (try? await client.shell(c)) ?? ""
-            appendLog("$ \(c)\n\(out.isEmpty ? "(无输出)" : out)")
-        }
-        appendLog("若按主页键仍回原桌面：在电视上打开新桌面，按提示开启桌面守护（无障碍）和通知使用权，或在系统设置里选它为默认桌面并点始终。原厂桌面先别删。")
-        await loadDeviceInfo()
-    }
-    // 云端清单（原包同源接口，标注来源）
-    func loadCatalog(channel: String, title: String) {
-        catalogTitle = title; isBusy = true
-        let urlStr = "\(Self.cloudBase)\(channel)/apps.json?sharecode=\(Self.shareCode)"
-        appendLog("拉取\(title)清单（来源: 原工具云端）…")
-        Task {
-            do {
-                let (data, _) = try await URLSession.shared.data(from: URL(string: urlStr)!)
-                let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-                let apps = (obj?["apps"] as? [[String: Any]]) ?? []
-                catalog = apps.map { a in
-                    CatalogApp(name: a["name"] as? String ?? "?",
-                               package: a["pkg"] as? String ?? "",
-                               version: a["ver"] as? String ?? "",
-                               url: "\(Self.cloudBase)\(channel)/\(a["apk"] as? String ?? "")?sharecode=\(Self.shareCode)",
-                               desc: a["desc"] as? String ?? "")
-                }
-                appendLog("\(title)共 \(catalog.count) 条")
-            } catch { appendLog("清单拉取失败: \(error.localizedDescription)") }
-            isBusy = false
-        }
-    }
-    func installCatalogApp(_ app: CatalogApp, setHome: Bool) {
-        isBusy = true
-        appendLog("下载 \(app.name) …")
-        Task {
-            do {
-                let (data, _) = try await URLSession.shared.data(from: URL(string: app.url)!)
-                let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(app.package).apk")
-                try data.write(to: tempURL)
-                appendLog("下载完成 \(data.count / 1024)KB，推送到电视…")
-                try await pushAndInstall(tempURL: tempURL, remotePath: "/data/local/tmp/\(app.package).apk",
-                                         setHomePackage: setHome ? app.package : nil)
-            } catch { appendLog("云端安装失败: \(error.localizedDescription)") }
-            isBusy = false; progress = 0
-        }
-    }
-    func maintenance(_ kind: String) {
-        switch kind {
-        case "trim": shellLogged("pm trim-caches 1024M", label: "清理缓存")
-        case "reboot": shellLogged("reboot", label: "重启电视")
-        case "home": keyEvent(3, "主页")
-        case "settings": shellLogged("am start -a android.settings.SETTINGS", label: "打开设置")
-        default: break
-        }
+struct Pressable: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .brightness(configuration.isPressed ? 0.08 : 0)
+            .animation(.spring(response: 0.28, dampingFraction: 0.62), value: configuration.isPressed)
     }
 }
 
+struct IconBadge: View {
+    let symbol: String
+    let colors: [Color]
+    var size: CGFloat = 38
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: size * 0.46, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing),
+                        in: RoundedRectangle(cornerRadius: size * 0.30, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: size * 0.30, style: .continuous).stroke(.white.opacity(0.35), lineWidth: 0.7))
+            .shadow(color: colors.first?.opacity(0.45) ?? .clear, radius: 8, y: 4)
+    }
+}
+
+struct SectionHeader: View {
+    let title: String
+    var subtitle: String? = nil
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.system(size: 21, weight: .bold)).tracking(-0.4)
+            if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.white.opacity(0.55)) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct PrimaryButton: View {
+    let title: String
+    var symbol: String? = nil
+    var colors: [Color] = [.blue, .cyan]
+    var disabled = false
+    var darkText = false
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                if let symbol { Image(systemName: symbol).font(.system(size: 15, weight: .semibold)) }
+                Text(title).font(.system(size: 16, weight: .semibold))
+            }
+            .foregroundStyle(darkText ? Color.black : Color.white)
+            .padding(.horizontal, 20).padding(.vertical, 13)
+            .background(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing), in: Capsule())
+            .overlay(Capsule().stroke(.white.opacity(0.35), lineWidth: 0.7))
+            .shadow(color: colors.first?.opacity(0.5) ?? .clear, radius: 12, y: 5)
+            .opacity(disabled ? 0.4 : 1)
+        }
+        .buttonStyle(Pressable()).disabled(disabled)
+    }
+}
+
+struct GhostButton: View {
+    let title: String
+    var symbol: String? = nil
+    var disabled = false
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let symbol { Image(systemName: symbol).font(.system(size: 14, weight: .semibold)) }
+                Text(title).font(.system(size: 15, weight: .medium))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16).padding(.vertical, 11)
+            .opacity(disabled ? 0.4 : 1)
+        }
+        .glassPanel(20)
+        .buttonStyle(Pressable()).disabled(disabled)
+    }
+}
+
+struct GlassField: View {
+    let placeholder: String
+    @Binding var text: String
+    var symbol = "magnifyingglass"
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: symbol).foregroundStyle(.white.opacity(0.55))
+            TextField(placeholder, text: $text)
+                .autocapitalization(.none).disableAutocorrection(true)
+                .foregroundStyle(.white)
+        }
+        .padding(.horizontal, 15).padding(.vertical, 13)
+        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 17, style: .continuous).stroke(.white.opacity(0.14), lineWidth: 0.8))
+    }
+}
+
+// MARK: - 主界面
 struct ContentView: View {
     @StateObject private var vm = TVViewModel()
     @State private var tab = 0
     @State private var showingFilePicker = false
-    @State private var pendingAction: (String, String)? // pkg, action
+    @State private var pendingAction: (String, String)?
     @State private var pendingCatalog: (CatalogApp, Bool)?
+    @Namespace private var tabNS
 
     var body: some View {
         ZStack {
-            LinearGradient(colors: [Color(red: 0.03, green: 0.05, blue: 0.12), Color(red: 0.08, green: 0.10, blue: 0.28), Color(red: 0.02, green: 0.14, blue: 0.20)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
+            AuroraBackground()
             VStack(spacing: 0) {
                 header
-                Group {
-                    switch tab {
-                    case 0: connectTab
-                    case 1: appsTab
-                    case 2: desktopTab
-                    case 3: remoteTab
-                    default: moreTab
-                    }
+                ZStack {
+                    page(0) { connectTab }
+                    page(1) { appsTab }
+                    page(2) { desktopTab }
+                    page(3) { remoteTab }
+                    page(4) { moreTab }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 tabBar
             }
         }
         .preferredColorScheme(.dark)
+        .sensoryFeedback(.selection, trigger: tab)
         .fileImporter(isPresented: $showingFilePicker, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first { vm.installAPK(url: url) }
         }
@@ -359,227 +208,603 @@ struct ContentView: View {
         }
     }
 
+    func page<Content: View>(_ index: Int, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .opacity(tab == index ? 1 : 0)
+            .scaleEffect(tab == index ? 1 : 0.985)
+            .offset(y: tab == index ? 0 : 10)
+            .allowsHitTesting(tab == index)
+            .animation(.spring(response: 0.42, dampingFraction: 0.85), value: tab)
+    }
+
+    var brandLine: String {
+        let brand = vm.deviceInfo.first(where: { $0.0 == "品牌" })?.1 ?? ""
+        let model = vm.deviceInfo.first(where: { $0.0 == "型号" })?.1 ?? ""
+        return [brand, model].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     var header: some View {
-        HStack {
+        HStack(alignment: .center, spacing: 12) {
+            IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 42)
             VStack(alignment: .leading, spacing: 2) {
-                Text("TV 桌面工具").font(.title2.bold())
-                Text(vm.status).font(.caption).foregroundStyle(.secondary)
+                Text(brandLine.isEmpty ? "TV 桌面工具" : brandLine)
+                    .font(.system(size: 20, weight: .bold)).tracking(-0.4).lineLimit(1)
+                HStack(spacing: 6) {
+                    BreathingDot(on: vm.isConnected)
+                    Text(vm.status).font(.caption).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                }
             }
             Spacer()
-            Circle().fill(vm.isConnected ? Color.green : Color.gray).frame(width: 12, height: 12)
-            if vm.isBusy { ProgressView().scaleEffect(0.8) }
+            if vm.isBusy { ProgressView().tint(.cyan) }
         }
-        .padding(.horizontal).padding(.top, 8).padding(.bottom, 6)
+        .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 8)
     }
+
     var tabBar: some View {
-        HStack(spacing: 4) {
-            ForEach(Array([("连接","tv"),("应用","square.grid.2x2"),("桌面","house"),("遥控","appletvremote.gen4"),("更多","ellipsis.circle")].enumerated()), id: \.offset) { i, item in
+        let items = [("连接", "tv"), ("应用", "square.grid.2x2.fill"), ("桌面", "house.fill"),
+                     ("遥控", "appletvremote.gen4.fill"), ("更多", "ellipsis")]
+        return HStack(spacing: 2) {
+            ForEach(Array(items.enumerated()), id: \.offset) { i, item in
                 Button {
-                    tab = i
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.78)) { tab = i }
                     if i == 2 && vm.catalog.isEmpty { vm.loadCatalog(channel: "desktop", title: "云端桌面") }
                 } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: item.1).font(.system(size: 20))
-                        Text(item.0).font(.caption2)
+                    VStack(spacing: 3) {
+                        Image(systemName: item.1).font(.system(size: 19, weight: .semibold))
+                        Text(item.0).font(.system(size: 11, weight: .medium))
                     }
-                    .frame(maxWidth: .infinity).padding(.vertical, 8)
-                    .foregroundStyle(tab == i ? Color.cyan : Color.secondary)
-                }
-            }
-        }
-        .padding(.horizontal, 8)
-        .glassCard(26)
-        .padding(.horizontal, 12).padding(.bottom, 6)
-    }
-    func card<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.headline)
-            content()
-        }
-        .padding(16).frame(maxWidth: .infinity, alignment: .leading).glassCard()
-    }
-    var connectTab: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                card("连接电视") {
-                    HStack {
-                        TextField("电视 IP，如 192.168.1.10", text: $vm.ipAddress)
-                            .keyboardType(.numbersAndPunctuation).autocapitalization(.none).disableAutocorrection(true)
-                            .padding(10).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-                        if vm.isConnected {
-                            Button("断开") { vm.disconnect() }.buttonStyle(.bordered)
-                        } else {
-                            Button("连接") { vm.connect() }.buttonStyle(.borderedProminent).disabled(vm.isBusy)
+                    .foregroundStyle(tab == i ? .white : .white.opacity(0.45))
+                    .frame(maxWidth: .infinity).padding(.vertical, 9)
+                    .background {
+                        if tab == i {
+                            Capsule().fill(LinearGradient(colors: [.blue.opacity(0.85), .purple.opacity(0.85)],
+                                                          startPoint: .leading, endPoint: .trailing))
+                                .matchedGeometryEffect(id: "tabPill", in: tabNS)
+                                .shadow(color: .blue.opacity(0.5), radius: 10, y: 4)
                         }
                     }
-                    Button(vm.scanning ? "扫描中…" : "扫描局域网找电视") { vm.scanLAN() }
-                        .buttonStyle(.bordered).disabled(vm.scanning)
-                    ForEach(vm.foundTVs, id: \.self) { ip in
-                        Button("📺 \(ip)  点此连接") { vm.connect(to: ip) }
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(Pressable())
+            }
+        }
+        .padding(6)
+        .glassPanel(30)
+        .padding(.horizontal, 16).padding(.bottom, 8).padding(.top, 4)
+    }
+
+    func panel<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 14) { content() }
+            .padding(20).frame(maxWidth: .infinity, alignment: .leading).glassPanel()
+    }
+
+    // MARK: 连接页
+    var connectTab: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 16) {
+                deviceHero
+                panel {
+                    SectionHeader(title: "手动连接", subtitle: "同一 Wi-Fi · 电视已开网络调试（5555）")
+                    GlassField(placeholder: "电视 IP，如 192.168.1.10", text: $vm.ipAddress, symbol: "network")
+                    HStack(spacing: 12) {
+                        if vm.isConnected {
+                            PrimaryButton(title: "断开连接", symbol: "xmark.circle.fill", colors: [.red, .orange]) { vm.disconnect() }
+                        } else {
+                            PrimaryButton(title: "连接电视", symbol: "bolt.fill", disabled: vm.isBusy) { vm.connect() }
+                        }
+                        GhostButton(title: vm.scanning ? "扫描中…" : "扫描找电视", symbol: "radar", disabled: vm.scanning) { vm.scanLAN() }
                     }
-                    Text("前提：同一 Wi-Fi，电视已开网络调试/ADB（5555）。路由器开了设备隔离/访客网络则连不上。仅无线调试 TLS 的电视暂连不了。")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if vm.scanning { RadarView() }
+                    ForEach(vm.foundTVs, id: \.self) { ip in
+                        Button { vm.connect(to: ip) } label: {
+                            HStack(spacing: 12) {
+                                IconBadge(symbol: "tv.fill", colors: [.teal, .green], size: 40)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(ip).font(.system(size: 16, weight: .semibold, design: .monospaced))
+                                    Text("开着 ADB · 点此连接").font(.caption).foregroundStyle(.white.opacity(0.55))
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").foregroundStyle(.white.opacity(0.4))
+                            }
+                            .padding(13)
+                            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 19, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 19, style: .continuous).stroke(.white.opacity(0.12), lineWidth: 0.8))
+                        }
+                        .buttonStyle(Pressable())
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    Text("路由器开了设备隔离/访客网络则连不上。仅无线调试 TLS 的电视暂连不了。")
+                        .font(.caption).foregroundStyle(.white.opacity(0.5))
                 }
                 if !vm.deviceInfo.isEmpty {
-                    card("设备信息") {
+                    panel {
+                        HStack {
+                            SectionHeader(title: "设备信息")
+                            GhostButton(title: "刷新", symbol: "arrow.clockwise") { Task { await vm.loadDeviceInfo() } }
+                        }
                         ForEach(vm.deviceInfo, id: \.0) { row in
-                            HStack { Text(row.0).foregroundStyle(.secondary); Spacer(); Text(row.1).multilineTextAlignment(.trailing) }
-                                .font(.subheadline)
+                            HStack(alignment: .top) {
+                                Text(row.0).foregroundStyle(.white.opacity(0.55))
+                                Spacer()
+                                Text(row.1).multilineTextAlignment(.trailing).fontWeight(.medium)
+                            }
+                            .font(.subheadline)
+                            if row.0 != vm.deviceInfo.last?.0 { Divider().overlay(.white.opacity(0.08)) }
                         }
-                        Button("刷新") { Task { await vm.loadDeviceInfo() } }.font(.caption)
                     }
                 }
-                card("分品牌开 ADB 速查") {
-                    Text("小米/Redmi：设置→关于→连按产品型号进开发者模式→账号与安全→开 ADB 调试和安装未知应用\nTCL/雷鸟：设置→关于→本机信息→遥控上下左右→更多里开 ADB\n海信/Vidda：工厂菜单路径复杂且有风险，只改指定项\n其他：设置→关于→连按内部版本号7次→开发者选项→USB/无线调试")
-                        .font(.caption).foregroundStyle(.secondary)
+                panel {
+                    SectionHeader(title: "分品牌开 ADB", subtitle: "电视上先打开网络调试")
+                    brandRow("小米 / Redmi", "设置→关于→连按产品型号进开发者模式→账号与安全→开 ADB 调试和安装未知应用", [.orange, .red])
+                    brandRow("TCL / 雷鸟", "设置→关于→本机信息→遥控上下左右→更多里开 ADB", [.red, .pink])
+                    brandRow("海信 / Vidda", "工厂菜单路径复杂且有风险，只改指定项", [.teal, .blue])
+                    brandRow("其他电视", "设置→关于→连按内部版本号 7 次→开发者选项→USB/无线调试", [.indigo, .purple])
                 }
                 logCard
-            }.padding()
-        }
-    }
-    var appsTab: some View {
-        VStack(spacing: 10) {
-            HStack {
-                Button("列出全部应用") { vm.loadPackages() }.buttonStyle(.borderedProminent).disabled(!vm.isConnected || vm.isBusy)
-                Button("选 APK 安装") { showingFilePicker = true }.buttonStyle(.bordered).disabled(!vm.isConnected || vm.isBusy)
-            }.padding(.horizontal).padding(.top, 4)
-            if vm.progress > 0 { ProgressView(value: vm.progress).padding(.horizontal) }
-            TextField("搜索中文名/包名", text: $vm.searchText)
-                .autocapitalization(.none).disableAutocorrection(true)
-                .padding(10).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12)).padding(.horizontal)
-            List(vm.filteredPackages, id: \.self) { pkg in
-                let meta = PackageInfo.meta(for: pkg)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(meta.name).font(.subheadline.bold())
-                        Text(meta.advice).font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(meta.advice == "可删" ? Color.green.opacity(0.3) : meta.advice == "不要动" ? Color.red.opacity(0.3) : Color.orange.opacity(0.3), in: Capsule())
-                        if vm.disabledPackages.contains(pkg) { Text("已停用").font(.caption2).foregroundStyle(.secondary) }
-                    }
-                    Text(pkg).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
-                    HStack(spacing: 14) {
-                        Button("打开") { vm.packageAction(pkg, "launch") }
-                        Button("停用") { pendingAction = (pkg, "disable") }
-                        Button("启用") { vm.packageAction(pkg, "enable") }
-                        Button("卸载") { pendingAction = (pkg, "uninstall") }.foregroundStyle(.red)
-                        Button("恢复") { vm.packageAction(pkg, "restore") }
-                    }.font(.caption).buttonStyle(.plain).foregroundStyle(.cyan)
-                }
-                .listRowBackground(Color.white.opacity(0.04))
             }
-            .scrollContentBackground(.hidden)
+            .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 18)
+            .animation(.spring(response: 0.45, dampingFraction: 0.85), value: vm.foundTVs)
         }
     }
+
+    func brandRow(_ name: String, _ desc: String, _ colors: [Color]) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            IconBadge(symbol: "tv", colors: colors, size: 34)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.subheadline.bold())
+                Text(desc).font(.caption).foregroundStyle(.white.opacity(0.55))
+            }
+        }
+    }
+
+    var deviceHero: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 30, style: .continuous)
+                .fill(LinearGradient(colors: [Color(red: 0.10, green: 0.25, blue: 0.65),
+                                              Color(red: 0.35, green: 0.12, blue: 0.60),
+                                              Color(red: 0.05, green: 0.45, blue: 0.55)],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+            Circle().fill(.white.opacity(0.14)).frame(width: 230, height: 230).offset(x: 130, y: -90).blur(radius: 30)
+            Circle().fill(.cyan.opacity(0.25)).frame(width: 180, height: 180).offset(x: -120, y: 90).blur(radius: 36)
+            VStack(spacing: 10) {
+                Image(systemName: vm.isConnected ? "tv.fill" : "tv.slash")
+                    .font(.system(size: 54, weight: .light))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.35), radius: 12, y: 6)
+                Text(brandLine.isEmpty ? (vm.isConnected ? "电视已连接" : "还没连接电视") : brandLine)
+                    .font(.system(size: 26, weight: .bold)).tracking(-0.5)
+                HStack(spacing: 7) {
+                    BreathingDot(on: vm.isConnected)
+                    Text(vm.status).font(.subheadline).foregroundStyle(.white.opacity(0.85))
+                }
+            }
+            .padding(.vertical, 34).padding(.horizontal, 20)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 30, style: .continuous).stroke(.white.opacity(0.28), lineWidth: 0.9))
+        .shadow(color: .blue.opacity(0.35), radius: 24, y: 12)
+    }
+
+    // MARK: 应用页
+    var appsTab: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 12) {
+                PrimaryButton(title: "列出全部应用", symbol: "list.bullet", disabled: !vm.isConnected || vm.isBusy) { vm.loadPackages() }
+                GhostButton(title: "选 APK 安装", symbol: "arrow.down.app.fill", disabled: !vm.isConnected || vm.isBusy) { showingFilePicker = true }
+                Spacer()
+            }
+            .padding(.horizontal, 16).padding(.top, 4)
+            if vm.progress > 0 {
+                ProgressView(value: vm.progress).tint(.cyan).padding(.horizontal, 16)
+            }
+            GlassField(placeholder: "搜索中文名 / 包名", text: $vm.searchText)
+                .padding(.horizontal, 16)
+            if vm.packages.isEmpty {
+                emptyState(symbol: "square.grid.2x2", title: "还没有应用列表",
+                           desc: vm.isConnected ? "点上方「列出全部应用」拉取电视里的包" : "先到连接页连上电视")
+            } else {
+                ScrollView(showsIndicators: false) {
+                    LazyVStack(spacing: 11) {
+                        ForEach(vm.filteredPackages, id: \.self) { pkg in appRow(pkg) }
+                    }
+                    .padding(.horizontal, 16).padding(.bottom, 18)
+                }
+            }
+        }
+    }
+
+    func adviceColor(_ advice: String) -> Color {
+        advice == "可删" ? .green : advice == "不要动" ? .red : .orange
+    }
+
+    func appRow(_ pkg: String) -> some View {
+        let meta = PackageInfo.meta(for: pkg)
+        let disabled = vm.disabledPackages.contains(pkg)
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .fill(DS.hueGradient(pkg))
+                        .frame(width: 50, height: 50)
+                        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(.white.opacity(0.3), lineWidth: 0.7))
+                        .shadow(color: .black.opacity(0.3), radius: 7, y: 4)
+                    Text(String(meta.name.prefix(1))).font(.system(size: 21, weight: .bold)).foregroundStyle(.white)
+                }
+                .opacity(disabled ? 0.45 : 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 7) {
+                        Text(meta.name).font(.system(size: 16, weight: .semibold)).lineLimit(1)
+                        HStack(spacing: 4) {
+                            Circle().fill(adviceColor(meta.advice)).frame(width: 7, height: 7)
+                            Text(meta.advice).font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(adviceColor(meta.advice))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(adviceColor(meta.advice).opacity(0.16), in: Capsule())
+                        if disabled {
+                            Text("已停用").font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.55))
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(.white.opacity(0.09), in: Capsule())
+                        }
+                    }
+                    Text(pkg).font(.system(.caption2, design: .monospaced)).foregroundStyle(.white.opacity(0.45)).lineLimit(1)
+                }
+                Spacer()
+            }
+            HStack(spacing: 8) {
+                miniAction("打开", "play.fill", .cyan) { vm.packageAction(pkg, "launch") }
+                miniAction("停用", "pause.circle.fill", .orange) { pendingAction = (pkg, "disable") }
+                miniAction("启用", "checkmark.circle.fill", .green) { vm.packageAction(pkg, "enable") }
+                miniAction("卸载", "trash.fill", .red) { pendingAction = (pkg, "uninstall") }
+                miniAction("恢复", "arrow.uturn.backward.circle.fill", .purple) { vm.packageAction(pkg, "restore") }
+            }
+        }
+        .padding(15)
+        .glassPanel(23)
+    }
+
+    func miniAction(_ title: String, _ symbol: String, _ color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol).font(.system(size: 11, weight: .semibold))
+                Text(title).font(.system(size: 13, weight: .medium))
+            }
+            .foregroundStyle(color)
+            .padding(.horizontal, 11).padding(.vertical, 7)
+            .background(color.opacity(0.14), in: Capsule())
+            .overlay(Capsule().stroke(color.opacity(0.3), lineWidth: 0.7))
+        }
+        .buttonStyle(Pressable())
+    }
+
+    func emptyState(symbol: String, title: String, desc: String) -> some View {
+        VStack(spacing: 12) {
+            Spacer()
+            Image(systemName: symbol).font(.system(size: 52, weight: .light)).foregroundStyle(.white.opacity(0.35))
+            Text(title).font(.title3.bold())
+            Text(desc).font(.subheadline).foregroundStyle(.white.opacity(0.55))
+            Spacer()
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    // MARK: 桌面页
     var desktopTab: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                card("换桌面（推荐 Aerial）") {
-                    Text("Aerial 是参照 tvOS 的开源干净桌面（MIT），无广告、航拍屏保、玻璃底板。装完自动授权并设为桌面；原厂桌面先留着别删，确认新桌面稳了再说。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        Button("云端桌面") { vm.loadCatalog(channel: "desktop", title: "云端桌面") }.buttonStyle(.bordered)
-                        Button("云端应用") { vm.loadCatalog(channel: "apps", title: "云端应用") }.buttonStyle(.bordered)
-                        Button("游戏厅") { vm.loadCatalog(channel: "gamehall", title: "游戏厅") }.buttonStyle(.bordered)
-                    }.font(.caption)
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 16) {
+                aerialHero
+                HStack(spacing: 10) {
+                    channelChip("云端桌面", "house.fill", "desktop", [.blue, .purple])
+                    channelChip("云端应用", "square.grid.2x2.fill", "apps", [.orange, .pink])
+                    channelChip("游戏厅", "gamecontroller.fill", "gamehall", [.green, .teal])
                 }
-                if vm.progress > 0 { ProgressView(value: vm.progress) }
-                ForEach(vm.catalog) { app in
-                    card(app.name) {
-                        Text("\(app.version) · \(app.package)").font(.caption).foregroundStyle(.secondary)
-                        Text(app.desc).font(.caption)
-                        Button(vm.catalogTitle == "云端桌面" ? "一键安装并设为桌面" : "下载并安装到电视") {
-                            pendingCatalog = (app, vm.catalogTitle == "云端桌面")
-                        }
-                        .buttonStyle(.borderedProminent).disabled(!vm.isConnected || vm.isBusy)
+                if vm.progress > 0 { ProgressView(value: vm.progress).tint(.cyan) }
+                if vm.catalog.isEmpty {
+                    emptyState(symbol: "cloud", title: "清单还没拉下来", desc: "点上方分类，从原工具云端拉取")
+                        .frame(height: 220)
+                } else {
+                    ForEach(vm.catalog) { app in catalogCard(app) }
+                }
+                panel {
+                    SectionHeader(title: "桌面维护", subtitle: "还原与实测")
+                    HStack(spacing: 12) {
+                        GhostButton(title: "查看桌面候选", symbol: "list.bullet.rectangle", disabled: !vm.isConnected) { vm.restoreAllDesktops() }
+                        GhostButton(title: "主页键实测", symbol: "house", disabled: !vm.isConnected) { vm.keyEvent(3, "主页") }
                     }
-                }
-                card("桌面维护") {
-                    Button("查看桌面候选") { vm.restoreAllDesktops() }.disabled(!vm.isConnected)
-                    Button("主页键实测") { vm.keyEvent(3, "主页") }.disabled(!vm.isConnected)
                     Text("一键还原思路：对原厂桌面包在应用页点启用/恢复，再设回默认。删错系统包找不到原包时只能刷官方固件。")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(.white.opacity(0.5))
                 }
                 logCard
-            }.padding()
+            }
+            .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 18)
         }
     }
+
+    var aerialHero: some View {
+        let aerial = vm.catalog.first(where: { $0.package == "app.orchard.tv" })
+        return ZStack(alignment: .bottomLeading) {
+            LinearGradient(colors: [Color(red: 0.98, green: 0.55, blue: 0.25),
+                                    Color(red: 0.85, green: 0.25, blue: 0.45),
+                                    Color(red: 0.25, green: 0.15, blue: 0.55)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            Circle().fill(.yellow.opacity(0.55)).frame(width: 150, height: 150).offset(x: 120, y: -70).blur(radius: 26)
+            Circle().fill(.white.opacity(0.18)).frame(width: 260, height: 260).offset(x: -90, y: 110).blur(radius: 40)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "star.fill").font(.caption)
+                    Text("首选推荐 · 开源 MIT").font(.caption.bold())
+                }
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(.black.opacity(0.28), in: Capsule())
+                Text("Aerial 桌面").font(.system(size: 32, weight: .bold)).tracking(-0.6)
+                Text("参照 tvOS 的干净桌面 · 无广告 · 航拍屏保 · 玻璃底板")
+                    .font(.subheadline).foregroundStyle(.white.opacity(0.88))
+                PrimaryButton(title: "一键安装并设为桌面", symbol: "sparkles",
+                              colors: [.white.opacity(0.95), .white.opacity(0.75)],
+                              disabled: !vm.isConnected || vm.isBusy || aerial == nil, darkText: true) {
+                    if let aerial { pendingCatalog = (aerial, true) }
+                }
+                if aerial == nil {
+                    Text("先点下方「云端桌面」拉清单，Aerial 出现后这里可一键装")
+                        .font(.caption).foregroundStyle(.white.opacity(0.75))
+                }
+            }
+            .padding(22)
+        }
+        .frame(height: 240)
+        .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 30, style: .continuous).stroke(.white.opacity(0.3), lineWidth: 0.9))
+        .shadow(color: .orange.opacity(0.3), radius: 24, y: 12)
+    }
+
+    func channelChip(_ title: String, _ symbol: String, _ channel: String, _ colors: [Color]) -> some View {
+        let active = vm.catalogTitle == title
+        return Button { vm.loadCatalog(channel: channel, title: title) } label: {
+            HStack(spacing: 7) {
+                Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
+                Text(title).font(.system(size: 15, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 15).padding(.vertical, 11)
+            .background(active ? AnyShapeStyle(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
+                               : AnyShapeStyle(.white.opacity(0.08)), in: Capsule())
+            .overlay(Capsule().stroke(.white.opacity(active ? 0.35 : 0.14), lineWidth: 0.8))
+            .shadow(color: active ? colors.first?.opacity(0.5) ?? .clear : .clear, radius: 10, y: 5)
+        }
+        .buttonStyle(Pressable())
+        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: active)
+    }
+
+    func catalogCard(_ app: CatalogApp) -> some View {
+        HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 17, style: .continuous)
+                    .fill(DS.hueGradient(app.package.isEmpty ? app.name : app.package))
+                    .frame(width: 58, height: 58)
+                    .overlay(RoundedRectangle(cornerRadius: 17, style: .continuous).stroke(.white.opacity(0.3), lineWidth: 0.7))
+                    .shadow(color: .black.opacity(0.3), radius: 8, y: 4)
+                Text(String(app.name.prefix(1))).font(.system(size: 24, weight: .bold)).foregroundStyle(.white)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 7) {
+                    Text(app.name).font(.system(size: 17, weight: .semibold)).lineLimit(1)
+                    if !app.version.isEmpty {
+                        Text(app.version).font(.caption2).foregroundStyle(.white.opacity(0.6))
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(.white.opacity(0.09), in: Capsule())
+                    }
+                }
+                Text(app.desc.isEmpty ? app.package : app.desc)
+                    .font(.caption).foregroundStyle(.white.opacity(0.55)).lineLimit(2)
+            }
+            Spacer()
+            Button {
+                pendingCatalog = (app, vm.catalogTitle == "云端桌面")
+            } label: {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 32))
+                    .foregroundStyle(LinearGradient(colors: [.cyan, .blue], startPoint: .top, endPoint: .bottom))
+            }
+            .buttonStyle(Pressable())
+            .disabled(!vm.isConnected || vm.isBusy)
+            .opacity(vm.isConnected ? 1 : 0.4)
+        }
+        .padding(16)
+        .glassPanel(24)
+    }
+
+    // MARK: 遥控页
     var remoteTab: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                card("遥控器") {
-                    VStack(spacing: 12) {
-                        remoteBtn("chevron.up", 19, "上")
-                        HStack(spacing: 28) {
-                            remoteBtn("chevron.left", 21, "左")
-                            Button("确认") { vm.keyEvent(23, "确认") }
-                                .frame(width: 84, height: 84).glassCard(42).font(.headline)
-                            remoteBtn("chevron.right", 22, "右")
-                        }
-                        remoteBtn("chevron.down", 20, "下")
-                        HStack(spacing: 16) {
-                            labeledBtn("返回", 4); labeledBtn("主页", 3); labeledBtn("菜单", 82)
-                        }
-                        HStack(spacing: 16) {
-                            labeledBtn("音量-", 25); labeledBtn("静音", 164); labeledBtn("音量+", 24)
-                        }
-                        HStack(spacing: 16) {
-                            labeledBtn("电源", 26); labeledBtn("信号源", 178); labeledBtn("设置", 176)
-                        }
-                    }.frame(maxWidth: .infinity)
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 16) {
+                panel {
+                    SectionHeader(title: "遥控器", subtitle: vm.isConnected ? "按键直达电视" : "先连接电视才能用")
+                    dpad.frame(maxWidth: .infinity).padding(.vertical, 6)
+                    HStack(spacing: 10) {
+                        remotePill("返回", "arrow.uturn.backward", 4)
+                        remotePill("主页", "house.fill", 3)
+                        remotePill("菜单", "line.3.horizontal", 82)
+                    }
+                    HStack(spacing: 10) {
+                        remotePill("音量−", "speaker.minus.fill", 25)
+                        remotePill("静音", "speaker.slash.fill", 164)
+                        remotePill("音量+", "speaker.plus.fill", 24)
+                    }
+                    HStack(spacing: 10) {
+                        remotePill("电源", "power", 26)
+                        remotePill("信号源", "rectangle.on.rectangle", 178)
+                        remotePill("设置", "gearshape.fill", 176)
+                    }
                 }
-                card("电视截图") {
-                    Button("截取电视画面") { vm.takeScreenshot() }.buttonStyle(.borderedProminent).disabled(!vm.isConnected || vm.isBusy)
+                panel {
+                    SectionHeader(title: "电视截图", subtitle: "看看电视现在显示什么")
+                    PrimaryButton(title: "截取电视画面", symbol: "camera.fill", colors: [.purple, .pink],
+                                  disabled: !vm.isConnected || vm.isBusy) { vm.takeScreenshot() }
                     if let shot = vm.screenshot {
-                        Image(uiImage: shot).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 14))
+                        Image(uiImage: shot).resizable().scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(.white.opacity(0.2), lineWidth: 0.8))
+                            .shadow(color: .black.opacity(0.4), radius: 14, y: 8)
+                            .transition(.scale(scale: 0.96).combined(with: .opacity))
                     }
                 }
+                .animation(.spring(response: 0.45, dampingFraction: 0.85), value: vm.screenshot != nil)
                 logCard
-            }.padding()
+            }
+            .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 18)
         }
     }
-    func remoteBtn(_ icon: String, _ code: Int, _ name: String) -> some View {
+
+    var dpad: some View {
+        ZStack {
+            Circle()
+                .fill(LinearGradient(colors: [Color(red: 0.16, green: 0.17, blue: 0.24),
+                                              Color(red: 0.05, green: 0.05, blue: 0.09)],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                .frame(width: 248, height: 248)
+                .overlay(Circle().stroke(LinearGradient(colors: [.white.opacity(0.4), .white.opacity(0.05)],
+                                                         startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1))
+                .shadow(color: .black.opacity(0.55), radius: 24, y: 14)
+            Circle().stroke(.white.opacity(0.07), lineWidth: 1).frame(width: 168, height: 168)
+            dpadKey("chevron.up", 19, "上").offset(y: -86)
+            dpadKey("chevron.down", 20, "下").offset(y: 86)
+            dpadKey("chevron.left", 21, "左").offset(x: -86)
+            dpadKey("chevron.right", 22, "右").offset(x: 86)
+            Button { vm.keyEvent(23, "确认") } label: {
+                Text("确认").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
+                    .frame(width: 92, height: 92)
+                    .background(LinearGradient(colors: [.blue, .purple], startPoint: .topLeading, endPoint: .bottomTrailing), in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.4), lineWidth: 0.9))
+                    .shadow(color: .blue.opacity(0.55), radius: 16, y: 7)
+            }
+            .buttonStyle(Pressable()).disabled(!vm.isConnected).opacity(vm.isConnected ? 1 : 0.45)
+        }
+        .frame(width: 260, height: 260)
+    }
+
+    func dpadKey(_ symbol: String, _ code: Int, _ name: String) -> some View {
         Button { vm.keyEvent(code, name) } label: {
-            Image(systemName: icon).font(.title2).frame(width: 64, height: 52)
-        }.glassCard(18).disabled(!vm.isConnected)
+            Image(systemName: symbol)
+                .font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
+                .frame(width: 62, height: 62)
+                .background(.white.opacity(0.07), in: Circle())
+        }
+        .buttonStyle(Pressable()).disabled(!vm.isConnected).opacity(vm.isConnected ? 1 : 0.45)
     }
-    func labeledBtn(_ name: String, _ code: Int) -> some View {
-        Button(name) { vm.keyEvent(code, name) }
-            .padding(.horizontal, 14).padding(.vertical, 10).glassCard(16).disabled(!vm.isConnected)
+
+    func remotePill(_ title: String, _ symbol: String, _ code: Int) -> some View {
+        Button { vm.keyEvent(code, title) } label: {
+            HStack(spacing: 6) {
+                Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
+                Text(title).font(.system(size: 15, weight: .medium))
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity).padding(.vertical, 13)
+            .opacity(vm.isConnected ? 1 : 0.45)
+        }
+        .glassPanel(19)
+        .buttonStyle(Pressable()).disabled(!vm.isConnected)
     }
+
+    // MARK: 更多页
     var moreTab: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                card("Shell 命令") {
-                    HStack {
-                        TextField("如 getprop ro.product.model", text: $vm.command)
-                            .autocapitalization(.none).disableAutocorrection(true)
-                            .padding(10).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-                        Button("执行") { vm.runCommand() }.buttonStyle(.borderedProminent).disabled(!vm.isConnected || vm.isBusy)
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 16) {
+                panel {
+                    SectionHeader(title: "Shell 命令", subtitle: "高级玩家通道")
+                    GlassField(placeholder: "如 getprop ro.product.model", text: $vm.command, symbol: "terminal.fill")
+                    PrimaryButton(title: "执行命令", symbol: "play.fill", colors: [.indigo, .blue],
+                                  disabled: !vm.isConnected || vm.isBusy) { vm.runCommand() }
+                }
+                panel {
+                    SectionHeader(title: "维护")
+                    HStack(spacing: 10) {
+                        maintTile("清理缓存", "sparkles", [.teal, .green]) { vm.maintenance("trim") }
+                        maintTile("电视设置", "gearshape.fill", [.gray, .indigo]) { vm.maintenance("settings") }
+                        maintTile("重启电视", "arrow.clockwise.circle.fill", [.red, .orange]) { vm.maintenance("reboot") }
                     }
-                }
-                card("维护") {
-                    HStack {
-                        Button("清理缓存") { vm.maintenance("trim") }
-                        Button("打开电视设置") { vm.maintenance("settings") }
-                        Button("重启电视") { vm.maintenance("reboot") }.foregroundStyle(.red)
-                    }.font(.caption).disabled(!vm.isConnected || vm.isBusy)
                     Text("用完关掉电视网络调试，避免同网他人连接。开机广告是固件播的，换桌面去不掉。")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(.white.opacity(0.5))
                 }
-                card("关于 v2") {
-                    Text("液态玻璃界面 · 图标 · 局域网扫描 · 设备识别 · 371 条预装包中文对照与删除建议 · 云端桌面/应用/游戏厅 · 一键换桌面 · 遥控器 · 电视截图。桌面推荐 Aerial（开源 MIT，借鉴设计不复制代码）。云端清单来源为原工具接口。")
-                        .font(.caption).foregroundStyle(.secondary)
+                panel {
+                    SectionHeader(title: "关于 v3")
+                    Text("tvOS 影院风界面 · 液态玻璃 · 极光底色 · 悬浮胶囊标签栏 · 局域网扫描 · 设备识别 · 371 条预装包中文对照与删除建议 · 云端桌面/应用/游戏厅 · 一键换 Aerial 桌面 · 圆形遥控盘 · 电视截图。Aerial 为开源 MIT 项目，借鉴设计不复制代码。云端清单来源为原工具接口。")
+                        .font(.caption).foregroundStyle(.white.opacity(0.55))
                 }
                 logCard
-            }.padding()
+            }
+            .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 18)
         }
     }
-    var logCard: some View {
-        card("日志") {
-            Text(vm.log.isEmpty ? "（暂无）" : vm.log)
-                .font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+
+    func maintTile(_ title: String, _ symbol: String, _ colors: [Color], action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 9) {
+                IconBadge(symbol: symbol, colors: colors, size: 44)
+                Text(title).font(.system(size: 14, weight: .medium)).foregroundStyle(.white)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 14)
+            .opacity(vm.isConnected && !vm.isBusy ? 1 : 0.45)
         }
+        .glassPanel(21)
+        .buttonStyle(Pressable())
+        .disabled(!vm.isConnected || vm.isBusy)
+    }
+
+    var logCard: some View {
+        panel {
+            HStack {
+                SectionHeader(title: "日志")
+                if !vm.log.isEmpty {
+                    GhostButton(title: "清空", symbol: "trash") { vm.log = "" }
+                }
+            }
+            ScrollView {
+                Text(vm.log.isEmpty ? "（暂无）" : vm.log)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 220)
+        }
+    }
+}
+
+struct BreathingDot: View {
+    let on: Bool
+    @State private var pulse = false
+    var body: some View {
+        ZStack {
+            if on {
+                Circle().fill(.green.opacity(0.35)).frame(width: 18, height: 18)
+                    .scaleEffect(pulse ? 1.5 : 0.8).opacity(pulse ? 0 : 1)
+            }
+            Circle().fill(on ? Color.green : Color.white.opacity(0.3)).frame(width: 9, height: 9)
+                .shadow(color: on ? .green.opacity(0.8) : .clear, radius: 5)
+        }
+        .frame(width: 18, height: 18)
+        .onAppear {
+            withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: false)) { pulse = true }
+        }
+    }
+}
+
+struct RadarView: View {
+    @State private var sweep = false
+    var body: some View {
+        ZStack {
+            ForEach(1...3, id: \.self) { i in
+                Circle().stroke(.cyan.opacity(0.35 - Double(i) * 0.08), lineWidth: 1)
+                    .frame(width: CGFloat(i) * 52, height: CGFloat(i) * 52)
+            }
+            Circle().fill(.cyan).frame(width: 8, height: 8).shadow(color: .cyan, radius: 6)
+            Capsule().fill(LinearGradient(colors: [.cyan.opacity(0.7), .clear], startPoint: .leading, endPoint: .trailing))
+                .frame(width: 78, height: 3)
+                .offset(x: 39)
+                .rotationEffect(.degrees(sweep ? 360 : 0))
+        }
+        .frame(height: 170)
+        .frame(maxWidth: .infinity)
+        .onAppear { withAnimation(.linear(duration: 2.2).repeatForever(autoreverses: false)) { sweep = true } }
     }
 }
