@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "3.3"
-    CURRENT_PROJECT_VERSION: "6"
+    MARKETING_VERSION: "3.3.1"
+    CURRENT_PROJECT_VERSION: "7"
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
 targets:
@@ -21,6 +21,8 @@ targets:
       path: TVTools/Info.plist
       properties:
         CFBundleDisplayName: TV桌面工具
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
