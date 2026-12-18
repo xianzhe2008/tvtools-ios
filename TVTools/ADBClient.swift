@@ -310,6 +310,14 @@ final class ADBClient {
         var output = Data()
         while true {
             let msg = try await readMessage(timeout: 30, step: "shell 等输出: \(command.prefix(40))")
+            // 只认本流的消息：上一条流的残留输出会让字段串位
+            // （实机存储栏显示成构建指纹就是这么来的）
+            if msg.arg1 != localID {
+                if msg.command == ADBCommand.wrte {
+                    try? await sendMessage(command: ADBCommand.okay, arg0: msg.arg1, arg1: msg.arg0, payload: Data())
+                }
+                continue
+            }
             switch msg.command {
             case ADBCommand.okay:
                 remoteID = msg.arg0
@@ -557,12 +565,52 @@ final class ADBClient {
     func pullFile(remotePath: String) async throws -> Data {
         do {
             try await ensureConnected()
-            return try await pullFileRaw(remotePath: remotePath)
+            return try await pullFileOnce(remotePath: remotePath)
         } catch {
             guard isRetryable(error), locked({ lastHost }) != nil else { throw error }
             log("拉取时连接丢失（\(error.localizedDescription)），重连后重试一次")
             try await ensureConnected()
+            return try await pullFileOnce(remotePath: remotePath)
+        }
+    }
+
+    private func pullFileOnce(remotePath: String) async throws -> Data {
+        do {
             return try await pullFileRaw(remotePath: remotePath)
+        } catch let error as ADBError {
+            guard case .syncFailed(let reason) = error else { throw error }
+            log("sync 拉取失败（\(reason)），改走 exec 流式拉取")
+            return try await pullViaExec(remotePath: remotePath)
+        }
+    }
+
+    /// exec:cat 文件，原始字节流式拉回（截图等，TCL 拒 sync 时用）。
+    private func pullViaExec(remotePath: String) async throws -> Data {
+        let (localID, remoteID) = try await openStream(
+            service: "exec:cat \(shellQuoted(remotePath))", step: "exec 拉取等电视接受")
+        var result = Data()
+        while true {
+            let msg = try await readMessage(timeout: 60, step: "exec 拉取等电视数据")
+            if msg.arg1 != localID { continue }
+            switch msg.command {
+            case ADBCommand.okay:
+                continue
+            case ADBCommand.wrte:
+                result.append(msg.payload)
+                if result.count > 64 * 1_048_576 {
+                    throw ADBError.syncFailed("exec 拉取文件过大，已中断保护")
+                }
+                try? await sendMessage(command: ADBCommand.okay, arg0: localID, arg1: msg.arg0, payload: Data())
+            case ADBCommand.clse:
+                try? await sendMessage(command: ADBCommand.clse, arg0: localID, arg1: remoteID, payload: Data())
+                if result.isEmpty {
+                    throw ADBError.syncFailed("exec 拉取为空：电视上可能没有这个文件（截图是否生成）")
+                }
+                log("exec 拉取完成 \(result.count / 1024)KB")
+                return result
+            default:
+                throw ADBError.protocolError("exec 拉取阶段收到意外命令 \(ADBCommand.name(msg.command))")
+            }
         }
     }
 

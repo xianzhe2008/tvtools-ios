@@ -145,17 +145,31 @@ final class TVViewModel: ObservableObject {
                      ("Android","ro.build.version.release"),("SDK","ro.build.version.sdk"),
                      ("固件","ro.build.display.id"),("CPU","ro.product.cpu.abi")]
         var rows: [(String,String)] = []
-        for (label, key) in props {
-            if let v = try? await client.shell("getprop \(key)") {
-                let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !t.isEmpty { rows.append((label, t)) }
+        // 一条 getprop 全量拉回本地解析，字段绝不对位
+        // （逐条 getprop 在 TCL 老固件上输出串位，存储栏曾显示成构建指纹）
+        if let all = try? await client.shell("getprop") {
+            var dict: [String: String] = [:]
+            for line in all.split(separator: "\n") {
+                // 格式: [ro.product.brand]: [TCL]
+                let parts = line.split(separator: ":", maxSplits: 1)
+                guard parts.count == 2 else { continue }
+                let key = parts[0].trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+                let val = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+                if !key.isEmpty { dict[key] = val }
+            }
+            for (label, key) in props {
+                if let v = dict[key], !v.isEmpty { rows.append((label, v)) }
             }
         }
         if let home = try? await client.shell("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME") {
-            rows.append(("当前桌面", home.trimmingCharacters(in: .whitespacesAndNewlines)))
+            let h = home.trimmingCharacters(in: .whitespacesAndNewlines)
+            if h.contains("/") { rows.append(("当前桌面", h)) }
         }
-        if let df = try? await client.shell("df -h /data | tail -1") {
-            rows.append(("存储", df.trimmingCharacters(in: .whitespacesAndNewlines)))
+        if let df = try? await client.shell("df -h /data") {
+            // 只认带 % 和 /data 的行，串位数据直接丢弃不显示
+            if let line = df.split(separator: "\n").last(where: { $0.contains("%") && $0.contains("/data") }) {
+                rows.append(("存储", String(line).trimmingCharacters(in: .whitespaces)))
+            }
         }
         CrashLog.write("loadDeviceInfo 拿到 \(rows.count) 行，准备更新 UI")
         deviceInfo = rows
@@ -432,13 +446,25 @@ final class TVViewModel: ObservableObject {
         Task {
             var rows: [(String, Double, String)] = []
             for (label, path) in [("数据分区", "/data"), ("系统分区", "/system"), ("缓存分区", "/cache")] {
-                if let out = try? await client.shell("df -k \(path) | tail -1") {
-                    let parts = out.split(separator: " ").map(String.init)
-                    // df -k: Filesystem 1K-blocks Used Available Use% Mounted
-                    if parts.count >= 5, let total = Double(parts[1]), let used = Double(parts[2]), total > 0 {
-                        let gb = { (kb: Double) in String(format: "%.1fG", kb / 1048576) }
-                        rows.append((label, used / total, "\(gb(used)) / \(gb(total)) · \(parts[4])"))
+                // Android 9 老固件 df 输出会换行/列名不同：全量 token 化，
+                // 找「总量 已用 可用 百分比%」数字序列，不按固定列号硬套
+                guard let out = try? await client.shell("df -k \(path)") else { continue }
+                let tokens = out.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" }).map(String.init)
+                var parsed: (total: Double, used: Double, pct: String)? = nil
+                if tokens.count >= 4 {
+                    for i in 0...(tokens.count - 4) {
+                        if let total = Double(tokens[i]), let used = Double(tokens[i + 1]),
+                           Double(tokens[i + 2]) != nil, tokens[i + 3].hasSuffix("%"), total > 0 {
+                            parsed = (total, used, tokens[i + 3])
+                            break
+                        }
                     }
+                }
+                if let p = parsed {
+                    let gb = { (kb: Double) in String(format: "%.1fG", kb / 1048576) }
+                    rows.append((label, p.used / p.total, "\(gb(p.used)) / \(gb(p.total)) · \(p.pct)"))
+                } else {
+                    appendLog("\(label) df 解析失败，电视原始输出: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
                 }
             }
             storageRows = rows
@@ -666,7 +692,7 @@ struct PrimaryButton: View {
             .shadow(color: colors.first?.opacity(0.5) ?? .clear, radius: 12, y: 5)
             .opacity(disabled ? 0.4 : 1)
         }
-        .buttonStyle(Pressable()).disabled(disabled)
+        .buttonStyle(LiquidPress()).disabled(disabled)
     }
 }
 
@@ -686,7 +712,7 @@ struct GhostButton: View {
             .opacity(disabled ? 0.4 : 1)
         }
         .glassPanel(20)
-        .buttonStyle(Pressable()).disabled(disabled)
+        .buttonStyle(LiquidPress()).disabled(disabled)
     }
 }
 
@@ -861,6 +887,7 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .buttonStyle(LiquidPress())
         .fullScreenCover(isPresented: $showingAppreciation) { AppreciationView() }
         .sensoryFeedback(.selection, trigger: tab)
         .fileImporter(isPresented: $showingFilePicker, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
@@ -975,7 +1002,7 @@ struct ContentView: View {
                             .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 19, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 19, style: .continuous).stroke(.white.opacity(0.12), lineWidth: 0.8))
                         }
-                        .buttonStyle(Pressable())
+                        .buttonStyle(LiquidPress())
                         .disabled(vm.isBusy)
                         .opacity(vm.isBusy ? 0.5 : 1)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -1141,7 +1168,7 @@ struct ContentView: View {
             .background(color.opacity(0.14), in: Capsule())
             .overlay(Capsule().stroke(color.opacity(0.3), lineWidth: 0.7))
         }
-        .buttonStyle(Pressable())
+        .buttonStyle(LiquidPress())
     }
 
     func emptyState(symbol: String, title: String, desc: String) -> some View {
@@ -1238,7 +1265,7 @@ struct ContentView: View {
             .overlay(Capsule().stroke(.white.opacity(active ? 0.35 : 0.14), lineWidth: 0.8))
             .shadow(color: active ? colors.first?.opacity(0.5) ?? .clear : .clear, radius: 10, y: 5)
         }
-        .buttonStyle(Pressable())
+        .buttonStyle(LiquidPress())
         .animation(.spring(response: 0.35, dampingFraction: 0.8), value: active)
     }
 
@@ -1272,7 +1299,7 @@ struct ContentView: View {
                     .font(.system(size: 32))
                     .foregroundStyle(LinearGradient(colors: [.cyan, .blue], startPoint: .top, endPoint: .bottom))
             }
-            .buttonStyle(Pressable())
+            .buttonStyle(LiquidPress())
             .disabled(!vm.isConnected || vm.isBusy)
             .opacity(vm.isConnected ? 1 : 0.4)
         }
@@ -1495,7 +1522,7 @@ struct ContentView: View {
                                         .foregroundStyle(.white).lineLimit(1)
                                 }
                             }
-                            .buttonStyle(Pressable()).disabled(!vm.isConnected)
+                            .buttonStyle(LiquidPress()).disabled(!vm.isConnected)
                             Spacer()
                             Button { vm.removeFavorite(cmd) } label: {
                                 Image(systemName: "trash").foregroundStyle(.red.opacity(0.8))
@@ -1519,7 +1546,7 @@ struct ContentView: View {
                         }
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(Pressable())
+                    .buttonStyle(LiquidPress())
                 }
                 panel {
                     SectionHeader(title: "关于")
@@ -1550,7 +1577,7 @@ struct ContentView: View {
             .opacity(vm.isConnected && !vm.isBusy ? 1 : 0.45)
         }
         .glassPanel(21)
-        .buttonStyle(Pressable())
+        .buttonStyle(LiquidPress())
         .disabled(!vm.isConnected || vm.isBusy)
     }
 
@@ -1562,14 +1589,23 @@ struct ContentView: View {
                     GhostButton(title: "清空", symbol: "trash") { vm.log = "" }
                 }
             }
-            ScrollView {
-                Text(vm.log.isEmpty ? "（暂无）" : vm.log)
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.75))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    Text(vm.log.isEmpty ? "（暂无）" : vm.log)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .id("logBottom")
+                }
+                .frame(maxHeight: 220)
+                .onChange(of: vm.log) { _, _ in
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        proxy.scrollTo("logBottom", anchor: .bottom)
+                    }
+                }
+                .onAppear { proxy.scrollTo("logBottom", anchor: .bottom) }
             }
-            .frame(maxHeight: 220)
         }
     }
 }
@@ -1626,7 +1662,7 @@ struct AppreciationView: View {
                                     in: Capsule())
                         .shadow(color: .pink.opacity(0.45), radius: 14, y: 6)
                 }
-                .buttonStyle(Pressable())
+                .buttonStyle(LiquidPress())
                 Spacer()
             }
             .padding(.horizontal, 24).padding(.vertical, 16)
