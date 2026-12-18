@@ -120,6 +120,12 @@ final class ADBClient {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw ADBError.connectionFailed("IP 为空") }
 
+        // 密钥准备提前到 TCP 之前：错 IP/对 IP 都先走这步，
+        // 若密钥环节有问题会在日志里明确停在这一步，而不是连上电视才崩
+        log("准备 RSA 密钥…")
+        let key = try ADBKey()
+        log("RSA 密钥就绪")
+
         let conn = NWConnection(to: .hostPort(host: NWEndpoint.Host(trimmed), port: nwPort), using: .tcp)
         let gen: Int = locked {
             generation += 1
@@ -136,9 +142,7 @@ final class ADBClient {
             log("TCP 已建立，等电视 ADB 响应…")
             startReceiveLoop(conn: conn, generation: gen)
 
-            log("读取/生成 RSA 密钥（Keychain）…")
-            let key = try ADBKey()
-            log("RSA 密钥就绪，发送 CNXN 握手")
+            log("发送 CNXN 握手")
             var hello = Data("host::".utf8)
             hello.append(0)
             try await sendMessage(command: ADBCommand.cnxn, arg0: 0x0100_0000, arg1: 256 * 1024, payload: hello)
@@ -567,6 +571,14 @@ final class ADBClient {
             guard isCurrent else { return }
 
             if let data, !data.isEmpty {
+                let firstChunk: Bool = self.locked {
+                    let wasEmpty = self.buffer.isEmpty && !self.connectedFlag
+                    return wasEmpty
+                }
+                if firstChunk {
+                    let hex = data.prefix(24).map { String(format: "%02x", $0) }.joined(separator: " ")
+                    CrashLog.write("ADB: 收到电视第一包数据 \(data.count)字节，前24字节: \(hex)")
+                }
                 let overflow: Bool = self.locked {
                     self.buffer.append(data)
                     return self.buffer.count > Self.maxBuffer
