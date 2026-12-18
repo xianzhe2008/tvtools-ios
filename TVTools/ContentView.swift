@@ -1092,7 +1092,8 @@ struct GlassField: View {
     }
 }
 
-// MARK: - 液态玻璃标签栏（长按/按住滑动跟手，松手落位）
+// MARK: - 液态玻璃标签栏（对标 iOS 26 原生：透明玻璃透镜罩住图标放大折射，
+// 长按药丸明显放大凸起、滑动跟手拉伸、松手回弹落位；iOS 18 用材质回退）
 struct LiquidTabBar: View {
     @Binding var tab: Int
     var onSelect: (Int) -> Void
@@ -1111,56 +1112,48 @@ struct LiquidTabBar: View {
             let w = geo.size.width
             let itemW = (w - pad * 2) / CGFloat(items.count)
             let active = hover ?? tab
-            // 药丸放大后的实际半宽，中心钳在容器内边距内，靠边标签放大时自动向内收，不越界
-            let pillBaseW = itemW - 4
-            let pillScaleX = stretch * (pressed ? 1.06 : 1)
+            let pillBaseW = itemW - 2
+            // 长按明显放大：横向拉伸随速度，纵向凸起溢出栏高（原生透镜感）
+            let pillScaleX = stretch * (pressed ? 1.10 : 1)
+            let pillScaleY: CGFloat = pressed ? 1.38 : 1
             let pillHalf = pillBaseW * pillScaleX / 2
-            let minCenter = pad + 2 + pillHalf
-            let maxCenter = w - pad - 2 - pillHalf
+            let minCenter = pad + pillHalf - 4
+            let maxCenter = w - pad - pillHalf + 4
             let pillCenter: CGFloat = {
                 let raw = dragX ?? (pad + itemW * (CGFloat(tab) + 0.5))
                 return min(max(raw, minCenter), max(minCenter, maxCenter))
             }()
             ZStack(alignment: .leading) {
-                // 跟手药丸
-                Capsule()
-                    .fill(LinearGradient(colors: [.blue.opacity(0.92), .purple.opacity(0.92)],
-                                         startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .overlay(alignment: .top) {
-                        Capsule().fill(.white.opacity(0.28)).frame(height: 14)
-                            .padding(.horizontal, 10).padding(.top, 2).blur(radius: 3)
-                    }
-                    .overlay(Capsule().stroke(
-                        LinearGradient(colors: [.white.opacity(0.55), .white.opacity(0.12)],
-                                       startPoint: .top, endPoint: .bottom), lineWidth: 0.8))
-                    .shadow(color: .blue.opacity(0.45), radius: 9, y: 4)
-                    .frame(width: pillBaseW, height: barHeight - pad * 2)
-                    .scaleEffect(x: pillScaleX,
-                                 y: pressed ? 1.12 : (dragX == nil ? 1 : 1.07))
-                    .offset(x: pillCenter - pillBaseW / 2)
-                    .animation(dragX == nil
-                               ? .spring(response: 0.35, dampingFraction: 0.8)
-                               : .spring(response: 0.16, dampingFraction: 0.86),
-                               value: pillCenter)
-                    .animation(.spring(response: 0.3, dampingFraction: 0.7), value: stretch)
+                // 图标层在下，透镜罩在上面放大折射
                 HStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.offset) { i, item in
+                        let center = pad + itemW * (CGFloat(i) + 0.5)
+                        // 离透镜越近放大越多，连续过渡（原生罩住放大感）
+                        let prox = max(0, 1 - abs(pillCenter - center) / itemW)
                         VStack(spacing: 2.5) {
                             Image(systemName: item.1).font(.system(size: 20, weight: .semibold))
                             Text(item.0).font(.system(size: 11, weight: active == i ? .semibold : .medium))
                         }
-                        .foregroundStyle(active == i ? .white : .white.opacity(0.62))
-                        .shadow(color: active == i ? .black.opacity(0.25) : .clear, radius: 2, y: 1)
-                        .scaleEffect(active == i && dragX != nil ? 1.1 : 1)
-                        .animation(.spring(response: 0.3, dampingFraction: 0.75), value: active)
+                        .foregroundStyle(active == i ? .white : .white.opacity(0.55 + 0.3 * prox))
+                        .scaleEffect(1 + 0.22 * prox * (pressed ? 1 : 0.35))
                         .frame(width: itemW, height: barHeight)
                         .contentShape(Rectangle())
                     }
                 }
+                // 玻璃透镜药丸（透明，非实心色块）
+                lensPill
+                    .frame(width: pillBaseW, height: barHeight - pad * 2)
+                    .scaleEffect(x: pillScaleX, y: pillScaleY)
+                    .offset(x: pillCenter - pillBaseW / 2)
+                    .animation(dragX == nil
+                               ? .spring(response: 0.38, dampingFraction: 0.68)
+                               : .spring(response: 0.14, dampingFraction: 0.82),
+                               value: pillCenter)
+                    .animation(.spring(response: 0.28, dampingFraction: 0.62), value: stretch)
+                    .animation(.spring(response: 0.3, dampingFraction: 0.6), value: pressed)
+                    .allowsHitTesting(false)
             }
             .frame(width: w, height: barHeight)
-            .scaleEffect(pressed ? 1.015 : 1)
-            .animation(.spring(response: 0.32, dampingFraction: 0.72), value: pressed)
             .modifier(TabBarGlass())
             .contentShape(Capsule())
             .gesture(
@@ -1168,10 +1161,9 @@ struct LiquidTabBar: View {
                     .onChanged { value in
                         if !pressed {
                             pressed = true
-                            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.55)
+                            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6)
                         }
-                        // 点按（位移小）不抢药丸，让它自己滑过去；位移够了才进入长按滑动跟手
-                        if abs(value.translation.width) > 7 { sliding = true }
+                        if abs(value.translation.width) > 5 { sliding = true }
                         guard sliding else { return }
                         let idx = index(at: value.location.x, itemW: itemW)
                         if hover != nil, hover != idx {
@@ -1180,13 +1172,12 @@ struct LiquidTabBar: View {
                         hover = idx
                         dragX = value.location.x
                         let speed = abs(value.velocity.width)
-                        stretch = 1.08 + min(speed / 4000, 0.14)
+                        stretch = 1.10 + min(speed / 2600, 0.22)
                     }
                     .onEnded { value in
-                        // 用预测落点定格，快速甩动也能落到目标标签，手感对标原生
                         let landing = sliding ? value.predictedEndLocation.x : value.location.x
                         let idx = index(at: landing, itemW: itemW)
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.66)) {
                             tab = idx
                             dragX = nil
                             hover = nil
@@ -1202,6 +1193,42 @@ struct LiquidTabBar: View {
         .padding(.horizontal, 16).padding(.bottom, 8).padding(.top, 4)
     }
 
+    /// 透明玻璃透镜：折射高光 + 色散边缘（青/品红细边）+ 凸起阴影。
+    /// iOS 26 用真 glassEffect clear 透镜；iOS 18 用超薄材质模拟。
+    @ViewBuilder private var lensPill: some View {
+        let rim = AngularGradient(
+            colors: [.cyan.opacity(0.75), .white.opacity(0.9), .pink.opacity(0.65),
+                     .yellow.opacity(0.45), .cyan.opacity(0.75)],
+            center: .center)
+        if #available(iOS 26.0, *) {
+            Capsule()
+                .fill(.white.opacity(0.06))
+                .glassEffect(.clear.interactive(), in: Capsule())
+                .overlay(Capsule().stroke(rim, lineWidth: pressed ? 1.6 : 1.1))
+                .overlay(alignment: .top) {
+                    Capsule().fill(.white.opacity(pressed ? 0.5 : 0.32))
+                        .frame(height: 10).padding(.horizontal, 14).padding(.top, 2.5)
+                        .blur(radius: 2.5)
+                }
+                .shadow(color: .black.opacity(pressed ? 0.5 : 0.3),
+                        radius: pressed ? 16 : 8, y: pressed ? 8 : 4)
+        } else {
+            Capsule()
+                .fill(.ultraThinMaterial)
+                .overlay(Capsule().fill(
+                    LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.04), .white.opacity(0.14)],
+                                   startPoint: .top, endPoint: .bottom)))
+                .overlay(Capsule().stroke(rim, lineWidth: pressed ? 1.6 : 1.1))
+                .overlay(alignment: .top) {
+                    Capsule().fill(.white.opacity(pressed ? 0.5 : 0.32))
+                        .frame(height: 10).padding(.horizontal, 14).padding(.top, 2.5)
+                        .blur(radius: 2.5)
+                }
+                .shadow(color: .black.opacity(pressed ? 0.5 : 0.3),
+                        radius: pressed ? 16 : 8, y: pressed ? 8 : 4)
+        }
+    }
+
     private func index(at x: CGFloat, itemW: CGFloat) -> Int {
         min(max(Int((x - pad) / itemW), 0), items.count - 1)
     }
@@ -1211,17 +1238,17 @@ struct TabBarGlass: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-                .glassEffect(.regular.interactive(), in: Capsule())
+                .glassEffect(.regular, in: Capsule())
                 .overlay(Capsule().stroke(
-                    LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.05)],
+                    LinearGradient(colors: [.white.opacity(0.4), .white.opacity(0.06)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8))
                 .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
         } else {
             content
                 .background(.ultraThinMaterial, in: Capsule())
-                .background(Color(red: 0.07, green: 0.08, blue: 0.16).opacity(0.55), in: Capsule())
+                .background(Color(red: 0.05, green: 0.06, blue: 0.12).opacity(0.6), in: Capsule())
                 .overlay(Capsule().stroke(
-                    LinearGradient(colors: [.white.opacity(0.32), .white.opacity(0.08)],
+                    LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.08)],
                                    startPoint: .top, endPoint: .bottom), lineWidth: 0.8))
                 .shadow(color: .black.opacity(0.4), radius: 16, y: 7)
         }
