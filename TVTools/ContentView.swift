@@ -3,15 +3,48 @@ import UniformTypeIdentifiers
 import Network
 
 @MainActor
+final class LogStore: ObservableObject {
+    @Published private(set) var text = ""
+    private var pendingText = ""
+    private var flushScheduled = false
+
+    func append(_ line: String) {
+        pendingText += line.hasSuffix("\n") ? line : line + "\n"
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self else { return }
+            self.flushScheduled = false
+            guard !self.pendingText.isEmpty else { return }
+            self.text += self.pendingText
+            self.pendingText = ""
+            // UI 只渲染最近 8K 字符；完整面包屑日志仍异步写入 crash.log。
+            if self.text.count > 12_000 { self.text = String(self.text.suffix(8_000)) }
+        }
+    }
+
+    func replace(_ value: String) {
+        pendingText = ""
+        text = value
+    }
+
+    func clear() {
+        pendingText = ""
+        text = ""
+    }
+}
+
+@MainActor
 final class TVViewModel: ObservableObject {
     @Published var ipAddress = UserDefaults.standard.string(forKey: "tv_ip") ?? ""
     @Published var status = "未连接"
     @Published var isConnected = false
     @Published var isBusy = false
-    @Published var log = ""
     @Published var command = ""
     @Published var packages: [String] = []
     @Published var disabledPackages: [String] = []
+    @Published private(set) var disabledPackageSet: Set<String> = []
     @Published var searchText = ""
     @Published var deviceInfo: [(String, String)] = []
     @Published var foundTVs: [String] = []
@@ -23,6 +56,7 @@ final class TVViewModel: ObservableObject {
     @Published var installPhase = ""
     @Published var progressSentBytes: Int64 = 0
     @Published var progressTotalBytes: Int64 = 0
+    private var progressGeneration = 0
     @Published var pushText = ""
     @Published var pushLink = ""
     @Published var brightness: Double = 160
@@ -31,6 +65,7 @@ final class TVViewModel: ObservableObject {
     @Published var exportText: String? = nil
     @Published var favorites: [String] = UserDefaults.standard.stringArray(forKey: "fav_cmds") ?? []
     let client = ADBClient()
+    let logStore = LogStore()
     /// 电视安卓 SDK 版本，命令方案按版本选（老固件没有新命令）
     var sdkInt = 0
     /// 识别到的品牌大类，用于兼容提示
@@ -42,34 +77,18 @@ final class TVViewModel: ObservableObject {
         if searchText.isEmpty { return packages }
         return packages.filter { $0.localizedCaseInsensitiveContains(searchText) || PackageInfo.meta(for: $0).name.contains(searchText) }
     }
-    private var pendingLog = ""
-    private var logFlushScheduled = false
     func appendLog(_ text: String) {
         CrashLog.write(text)
-        // 日志合并刷新：逐行改 @Published 会让整页反复重排版，是卡顿主因之一。
-        // 先攒进缓冲区，最多每 0.15 秒刷一次界面。
-        pendingLog += text.hasSuffix("\n") ? text : text + "\n"
-        guard !logFlushScheduled else { return }
-        logFlushScheduled = true
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard let self else { return }
-            self.logFlushScheduled = false
-            if !self.pendingLog.isEmpty {
-                self.log += self.pendingLog
-                self.pendingLog = ""
-                // 界面只保留尾部 1.6 万字渲染，完整日志在 crash.log 文件里
-                if self.log.count > 12_000 { self.log = String(self.log.suffix(8_000)) }
-            }
-        }
+        // 日志状态与业务 ViewModel 分离，并批量刷新，避免每条日志重算整个应用界面。
+        logStore.append(text)
     }
 
     init() {
         // 上次运行日志（含闪退前最后一步）先显示出来，再记本次
         if !CrashLog.previousLog.isEmpty {
-            log = "——上次运行日志（闪退就看最后几行）——\n"
+            logStore.replace("——上次运行日志（闪退就看最后几行）——\n"
                 + String(CrashLog.previousLog.suffix(6000))
-                + "\n——本次运行——\n"
+                + "\n——本次运行——\n")
         }
         // ADB 连接每一步进 App 内日志区并同步落盘，闪退/卡住都能定位
         client.setLogHandler { [weak self] line in
@@ -135,7 +154,7 @@ final class TVViewModel: ObservableObject {
         ipAddress = host
         UserDefaults.standard.set(host, forKey: "tv_ip")
         // 切电视清旧状态：上一台的应用列表/可写目录/SDK 不能串到新电视上
-        packages = []; disabledPackages = []; deviceInfo = []; storageRows = []
+        packages = []; disabledPackages = []; disabledPackageSet = []; deviceInfo = []; storageRows = []
         screenshot = nil; writableDir = nil; sdkInt = 0; brandKind = ""
         appendLog("点连接 \(host):5555，开始…")
         isBusy = true
@@ -224,7 +243,7 @@ final class TVViewModel: ObservableObject {
     static func brandTip(_ kind: String) -> String {
         switch kind {
         case "小米/Redmi": return "装应用时电视可能弹 USB 安装确认，遥控器点继续；原厂桌面千万别删。"
-        case "TCL/雷鸟": return "这家固件可能拒绝 pm 安装。App 只检测不改开关；被拦时请在电视 设置→系统→安全/应用管理→允许安装未知应用（部分固件在 设置→通用→安全→未知来源）手动打开，再重试。"
+        case "TCL/雷鸟": return "若电视提示系统禁止安装，通常可在主页→设置→设备偏好设置→安全性和限制→未知来源中手动检查；TCL 各型号固件菜单可能不同。只使用电视界面授权，应用不会改系统开关。"
         case "海信/Vidda": return "若安装被拦，去电视设置里开未知来源/开发者选项再试。"
         case "创维/酷开": return "酷开系统装第三方桌面后，记得在设置里把默认桌面切过去并选始终。"
         case "华为/荣耀": return "鸿蒙电视 ADB 入口在开发者选项，安装确认弹窗别漏点。"
@@ -348,6 +367,7 @@ final class TVViewModel: ObservableObject {
                 packages = out.split(separator: "\n").map { $0.replacingOccurrences(of: "package:", with: "").trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.sorted()
                 let dis = try await client.shell("pm list packages -d")
                 disabledPackages = dis.split(separator: "\n").map { $0.replacingOccurrences(of: "package:", with: "").trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.sorted()
+                disabledPackageSet = Set(disabledPackages)
                 appendLog("共 \(packages.count) 个包，已停用 \(disabledPackages.count) 个")
             } catch { appendLog("列包失败: \(error.localizedDescription)") }
             isBusy = false
@@ -459,27 +479,33 @@ final class TVViewModel: ObservableObject {
                 try FileManager.default.copyItem(at: url, to: tempURL)
                 try await pushAndInstall(tempURL: tempURL, remotePath: remotePath, setHomePackage: setHomePackage)
             } catch { appendLog("安装失败: \(error.localizedDescription)\n下一步：\(failureAdvice(error))") }
-            isBusy = false; progress = 0; installPhase = ""; progressSentBytes = 0; progressTotalBytes = 0
+            isBusy = false; clearTransferProgress()
         }
     }
-    private var lastProgressShown: Double = -1
-    func updateProgress(_ f: Double) {
-        // 推送每 16KB 回调一次，逐次刷界面会卡；变化超过 1% 或到头才刷
-        if f >= 1 || abs(f - lastProgressShown) >= 0.01 {
-            lastProgressShown = f
-            progress = f
-            if progressTotalBytes > 0 {
-                progressSentBytes = Int64((Double(progressTotalBytes) * min(max(f, 0), 1)).rounded())
-            }
-            if f >= 1, installPhase.hasPrefix("正在传输") {
-                installPhase = "已传完，等待电视安装确认…"
-            }
+    func updateProgress(sentBytes: Int64, totalBytes: Int64, generation: Int) {
+        guard generation == progressGeneration else { return }
+        let total = max(totalBytes, 0)
+        let sent = min(max(sentBytes, 0), total)
+        progressSentBytes = sent
+        progressTotalBytes = total
+        progress = total > 0 ? Double(sent) / Double(total) : 0
+        if total > 0, sent == total, installPhase.hasPrefix("正在传输") {
+            installPhase = "APK 数据已传完，电视正在处理安装…"
         }
     }
     func beginTransfer(totalBytes: Int64, label: String) {
-        progress = 0; lastProgressShown = -1
-        progressSentBytes = 0; progressTotalBytes = totalBytes
+        progressGeneration += 1
+        progressTotalBytes = max(totalBytes, 0)
+        progressSentBytes = 0
+        progress = 0
         installPhase = label
+    }
+    private func clearTransferProgress() {
+        progressGeneration += 1
+        progress = 0
+        installPhase = ""
+        progressSentBytes = 0
+        progressTotalBytes = 0
     }
     private var writableDir: String?
     /// TCL shell 对 /data/local/tmp 无写权限（Permission denied 实测），
@@ -502,18 +528,9 @@ final class TVViewModel: ObservableObject {
         appendLog("电视上没探到可写目录（探测输出: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))），改走流式安装")
         return nil
     }
-    /// 安装多路自动尝试（按成功率排序，日志写清每路结果）：
-    /// 0 预处理：放行非市场安装、清 TCL InstallConfig 黑名单
-    /// 1 流式安装 shell:pm/cmd -S + 会话式（不落文件，绕 avc/目录权限）
-    /// 2 推送落盘 + cp 到多候选路径逐个 pm install
-    /// 3 调电视系统安装器 UI 装 /sdcard 里的 apk（用户在电视上点确认），轮询包出现
-    /// 安装前检测（只读，不改电视安全开关、不绕过安装策略）：
-    /// TCL/雷鸟固件魔改了 pm，读系统属性 persist.tcl.debug.installapk，为 0 就打印
-    /// Get install_switch_flag: 0 并拒绝 pm/会话安装（实机与公开反编译一致，不是误判）；
-    /// 系统安装器另受 persist.tcl.installapk.enable 控制。检测到拒绝时提示用户在电视
-    /// 设置里手动允许，并跳过注定被拒的 pm 路线、直走系统安装器确认路线。
-    /// 返回 pm 路线是否可用。原工具/网上确有改属性等绕过命令，按边界只记录不执行。
-    /// 返回 (pm路线可用, 安装器开关原值)。只读检测，不改开关、不绕过策略。
+    /// 安装策略只读检测：识别电视端 InstallConfig/系统属性的明确拒绝信号，
+    /// 不写属性、不修改安全设置；遇到明确拒绝时停止静默 PM 命令。
+    /// 返回 (PM 路线可用, 系统安装器开关原值)。
     func detectInstallPolicy() async -> (pmAllowed: Bool, installerSwitch: String) {
         func prop(_ key: String) async -> String {
             let out = (try? await client.shell("getprop \(key)")) ?? ""
@@ -525,14 +542,26 @@ final class TVViewModel: ObservableObject {
         let installerSwitch = await prop("persist.tcl.installapk.enable")
         let query = (try? await client.shell("content query --uri content://com.tcl.providers.config/InstallConfig --projection config_content")) ?? ""
         appendLog("安装策略检测：pm开关=\(pmSwitch)，安装器开关=\(installerSwitch)，InstallConfig=\(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "无结果" : "有配置")（只检测，未改任何开关）")
-        let pmAllowed = pmSwitch == "1" || pmSwitch == "(空)"
-        if !pmAllowed {
-            appendLog("⚠ 电视策略拒绝 pm 安装（install_switch=\(pmSwitch)），这不是误判。请在电视上手动允许：设置→系统→安全/应用管理→允许安装未知应用（部分 TCL 固件在 设置→通用→安全→未知来源）。本次走系统安装器路线，电视弹确认框时用遥控器点「安装/继续」。")
+        let explicitVendorDenial = query.localizedCaseInsensitiveContains("Get install_switch_flag: 0")
+        let knownDenial = explicitVendorDenial || pmSwitch == "0"
+        if knownDenial {
+            let evidence = explicitVendorDenial
+                ? "TCL InstallConfig 查询明确返回 install_switch_flag=0"
+                : "只读系统属性 persist.tcl.debug.installapk=0（与已观察到的拒绝提示一致）"
+            appendLog("⚠ \(evidence)：这是电视侧安装策略信号，不是本应用仅凭文件校验作出的猜测。已停止静默 PM 安装路线；不会写属性或绕过策略。请在电视上手动检查：主页→设置→设备偏好设置→安全性和限制→未知来源（菜单依固件可能不同）；若按来源授权，只允许你信任的 APK 打开器。")
+            installPhase = "电视策略禁止静默安装，准备系统安装器…"
+        } else if pmSwitch != "1" && pmSwitch != "(空)" {
+            appendLog("安装策略属性返回非标准值 \(pmSwitch)，无法据此定性；仅尝试一次正常 PM 安装，以电视实际回复为准。只读检测，未改设置。")
         }
         if installerSwitch != "1" && installerSwitch != "(空)" {
-            appendLog("⚠ 电视安装器开关=\(installerSwitch)，系统安装器也可能被策略拦。若电视始终不弹确认框，请在电视 设置→系统→安全/应用管理→允许安装未知应用 手动打开后重试。")
+            appendLog("电视安装器开关=\(installerSwitch)，系统安装器也可能受策略限制；若无确认界面，请按电视固件检查未知来源设置。")
         }
-        return (pmAllowed, installerSwitch)
+        return (!knownDenial, installerSwitch)
+    }
+    private func isExplicitInstallPolicyDenial(_ text: String) -> Bool {
+        let value = text.lowercased()
+        return value.contains("get install_switch_flag: 0")
+            || value.contains("install apk has be disabled from pm by system default")
     }
     /// 电视上文件大小（字节），查不到返回 -1。
     func remoteFileSize(_ path: String) async -> Int64 {
@@ -544,16 +573,16 @@ final class TVViewModel: ObservableObject {
         let out = (try? await client.shell("dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity|mResumedActivity' | head -2")) ?? ""
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    /// v3.4.2：文件只传一次落电视，各安装路线复用同一文件，进度只走一遍；
-    /// 电视上已有同名同大小文件（重试）直接复用不重传，大小不对才重传。
-    /// 无可写目录时才走流式安装（那也是唯一一次传输）。
+    /// v3.4.2 单次传输：落盘文件供 PM 或系统安装器复用；无可写目录时才尝试唯一一次流式安装。
+    /// InstallConfig/属性/实际回复若明确拒绝静默 PM，就停止后续 PM 安装命令，不修改电视安全设置。
     func pushAndInstall(tempURL: URL, remotePath: String, setHomePackage: String?, expectedPackage: String? = nil) async throws {
-        let (pmAllowed, installerSwitch) = await detectInstallPolicy()
+        var (pmAllowed, installerSwitch) = await detectInstallPolicy()
         let totalBytes = Int64((try? FileManager.default.attributesOfItem(atPath: tempURL.path)[.size] as? NSNumber)?.int64Value ?? 0)
         let fileName = tempURL.lastPathComponent
         var out = ""
         var pushedPath: String? = nil
-        // 唯一一次传输：落到可写目录
+
+        // 唯一一次传输：落到可写目录。若相同大小文件已存在，直接复用不重传。
         if let dir = await probeWritableDir() {
             let target = "\(dir)/\(fileName)"
             let existing = await remoteFileSize(target)
@@ -564,9 +593,10 @@ final class TVViewModel: ObservableObject {
             } else {
                 if existing > 0 { appendLog("电视上旧文件大小 \(existing) 与本地 \(totalBytes) 不一致，重新传输一次") }
                 beginTransfer(totalBytes: totalBytes, label: "正在传输到电视（只传一次）…")
+                let generation = progressGeneration
                 do {
-                    try await client.pushFile(localURL: tempURL, remotePath: target) { [weak self] f in
-                        Task { @MainActor in self?.updateProgress(f) }
+                    try await client.pushFile(localURL: tempURL, remotePath: target) { [weak self] sent, total in
+                        Task { @MainActor in self?.updateProgress(sentBytes: sent, totalBytes: total, generation: generation) }
                     }
                     let landed = await remoteFileSize(target)
                     if landed == totalBytes {
@@ -580,7 +610,8 @@ final class TVViewModel: ObservableObject {
                 }
             }
         }
-        // 路线1：pm 安装已落盘文件（电视内 cp 到其它路径，不重传）
+
+        // 路线1：已落盘 APK 的常规 pm 安装。明确策略拒绝后不再尝试其它 PM 安装命令。
         if pmAllowed, let pushedPath {
             installPhase = "已传完，路线1：电视内部安装…"
             var candidates = [pushedPath]
@@ -591,31 +622,55 @@ final class TVViewModel: ObservableObject {
                 appendLog("电视内复制到 \(dest): \(cpOut.contains("CP_OK") ? "成功" : "失败")")
                 if cpOut.contains("CP_OK") { candidates.append(dest) }
             }
-            for path in candidates {
+            for path in candidates where pmAllowed {
                 out = (try? await client.shell("pm install -r -t \(shellQuote(path))")) ?? ""
                 appendLog("路线1 pm install \(path): \(out.isEmpty ? "(无输出)" : out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))")
                 if out.contains("Success") { break }
+                if isExplicitInstallPolicyDenial(out) {
+                    pmAllowed = false
+                    installPhase = "电视策略禁止静默安装，准备系统安装器…"
+                    appendLog("电视明确拒绝静默安装；停止其余 PM 安装命令，不尝试改系统策略。")
+                    break
+                }
                 out = (try? await client.shell("cmd package install -r -t --user 0 \(shellQuote(path))")) ?? ""
                 appendLog("路线1 cmd package install \(path): \(out.isEmpty ? "(无输出)" : out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))")
                 if out.contains("Success") { break }
+                if isExplicitInstallPolicyDenial(out) {
+                    pmAllowed = false
+                    installPhase = "电视策略禁止静默安装，准备系统安装器…"
+                    appendLog("电视明确拒绝静默安装；停止其余 PM 安装命令，不尝试改系统策略。")
+                    break
+                }
             }
         } else if !pmAllowed {
-            appendLog("路线1 跳过：电视策略拒绝 pm 安装")
+            appendLog("路线1 跳过：电视策略明确拒绝静默 PM 安装")
         }
-        // 无落盘文件且 pm 可用：流式安装作为唯一传输
+
+        // 无落盘路径且策略允许时才尝试一次流式安装，满足“只传一次”。
         if !out.contains("Success"), pushedPath == nil, pmAllowed {
             installPhase = "无可写目录，改走流式安装…"
             beginTransfer(totalBytes: totalBytes, label: "正在传输到电视（流式安装）…")
-            out = (try? await client.streamInstall(localURL: tempURL) { [weak self] f in
-                Task { @MainActor in self?.updateProgress(f) }
+            let generation = progressGeneration
+            out = (try? await client.streamInstall(localURL: tempURL) { [weak self] sent, total in
+                Task { @MainActor in self?.updateProgress(sentBytes: sent, totalBytes: total, generation: generation) }
             }) ?? ""
             appendLog("流式安装结果: \(out.isEmpty ? "(无输出)" : out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
+            if isExplicitInstallPolicyDenial(out) {
+                pmAllowed = false
+                installPhase = "电视策略禁止静默安装"
+                appendLog("流式安装收到电视策略拒绝回复；不再重试 PM。没有可供系统安装器打开的落盘文件。")
+            }
         }
-        // 路线2：系统安装器，多写法逐个试，每种查前台确认是否真弹出来
+
+        if !out.contains("Success"), pushedPath == nil, !pmAllowed {
+            installPhase = "电视策略禁止静默安装，且未找到可供系统安装器使用的存储路径"
+            appendLog("未找到电视可写目录；不会重试静默 PM，也不会绕过策略。请在电视上手动允许可信来源后再重试。")
+        }
+
+        // 路线2：只请求电视系统安装器显示确认界面，安装决定仍由电视和用户完成。
         if !out.contains("Success"), let pushedPath {
             installPhase = "路线2：调电视安装器，请看电视屏幕…"
             let mime = "application/vnd.android.package-archive"
-            // 先探电视上有哪些安装器包
             let pkgs = (try? await client.shell("pm list packages | grep -i -E 'packageinstaller|installer'")) ?? ""
             appendLog("电视上的安装器包: \(pkgs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(没查到)" : pkgs.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))")
             let resolve = (try? await client.shell("cmd package resolve-activity --brief -a android.intent.action.VIEW -t \(mime) 2>/dev/null | tail -1")) ?? ""
@@ -645,7 +700,7 @@ final class TVViewModel: ObservableObject {
                 appendLog("路线2 写法「\(name)」后前台: \(top.isEmpty ? "(查不到)" : top.prefix(160))")
                 if top.lowercased().contains("installer") || top.lowercased().contains("packageinstaller") {
                     installerShown = true
-                    appendLog("安装器已弹到电视前台，请用遥控器点「安装/继续」")
+                    appendLog("安装器已弹到电视前台，请用遥控器检查应用信息并决定是否安装")
                     break
                 }
                 if let pkg = expectedPackage ?? setHomePackage {
@@ -667,19 +722,19 @@ final class TVViewModel: ObservableObject {
                     }
                     if !out.contains("Success") { appendLog("路线2 安装器弹了但等 60 秒没装好（电视上可能没点确认）") }
                 } else {
-                    appendLog("路线2 安装器已调起，但不知道包名无法自动确认，请在电视上点完安装后回应用页刷新看")
+                    appendLog("路线2 安装器已调起，但不知道包名无法自动确认；请在电视上完成安装后回应用页刷新")
                 }
             } else if !out.contains("Success") {
                 let policyNote = (installerSwitch != "1" && installerSwitch != "(空)")
-                    ? "电视安装器开关=\(installerSwitch)，策略连安装器也拦了。"
+                    ? "电视安装器开关=\(installerSwitch)，策略可能也拦截了系统安装器。"
                     : "多种写法电视都没把安装器弹到前台。"
-                appendLog("⚠ 路线2 失败：\(policyNote)请在电视上手动允许后重试：设置→系统→安全/应用管理→允许安装未知应用（部分 TCL 固件在 设置→通用→安全→未知来源）；文件已在电视 \(pushedPath)，也可在电视文件管理器里点它手动安装。")
-                installPhase = "电视没弹安装确认，请按日志手动允许后重试"
+                appendLog("⚠ 路线2 失败：\(policyNote)请在电视上检查主页→设置→设备偏好设置→安全性和限制→未知来源（菜单依固件可能不同）；文件已在电视 \(pushedPath)，也可从电视文件管理器手动打开，系统权限仍由电视控制。")
+                installPhase = "电视没弹安装确认，请检查电视设置与日志"
             }
         }
         appendLog("安装结果: \(out.isEmpty ? "(无输出)" : out)")
         guard out.contains("Success") else {
-            throw ADBError.syncFailed("安装未成功，电视最后回复: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))。下一步：TCL/雷鸟请在电视 设置→系统→安全/应用管理→允许安装未知应用（部分固件在 设置→通用→安全→未知来源）手动打开后重试，文件已在电视上重试不会重传；已打开仍失败，把日志截图发开发者并注明品牌型号和安卓版本")
+            throw ADBError.syncFailed("安装未成功，电视最后回复: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))。TCL/雷鸟可先在电视界面检查：主页→设置→设备偏好设置→安全性和限制→未知来源；该路径按 TCL Android TV 通用说明，x32a0 菜单可能随地区/固件变化。找不到该项或授权后仍失败，请按本机固件向 TCL 确认，并附本次日志。")
         }
         if let pkg = expectedPackage ?? setHomePackage {
             let path = try await client.shell("pm path \(pkg)")
@@ -745,7 +800,7 @@ final class TVViewModel: ObservableObject {
                                          setHomePackage: setHome ? app.package : nil,
                                          expectedPackage: app.package)
             } catch { appendLog("云端安装失败: \(error.localizedDescription)\n下一步：\(failureAdvice(error))") }
-            isBusy = false; progress = 0; installPhase = ""; progressSentBytes = 0; progressTotalBytes = 0
+            isBusy = false; clearTransferProgress()
         }
     }
     // MARK: v3.3 丰富化
@@ -909,14 +964,14 @@ final class TVViewModel: ObservableObject {
 enum DS {
     static let ink = Color(red: 0.02, green: 0.02, blue: 0.05)
     static let cardRadius: CGFloat = 26
+    private static let huePalettes: [[Color]] = [
+        [.blue, .cyan], [.purple, .pink], [.orange, .red], [.green, .mint],
+        [.indigo, .purple], [.teal, .green], [.pink, .orange], [.cyan, .blue],
+        [.yellow, .orange], [.mint, .teal]
+    ]
     static func hueGradient(_ seed: String) -> LinearGradient {
-        let palettes: [[Color]] = [
-            [.blue, .cyan], [.purple, .pink], [.orange, .red], [.green, .mint],
-            [.indigo, .purple], [.teal, .green], [.pink, .orange], [.cyan, .blue],
-            [.yellow, .orange], [.mint, .teal]
-        ]
-        let idx = abs(seed.unicodeScalars.reduce(0) { $0 + Int($1.value) }) % palettes.count
-        return LinearGradient(colors: palettes[idx], startPoint: .topLeading, endPoint: .bottomTrailing)
+        let idx = abs(seed.unicodeScalars.reduce(0) { $0 + Int($1.value) }) % huePalettes.count
+        return LinearGradient(colors: huePalettes[idx], startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 }
 
@@ -1353,7 +1408,7 @@ struct ContentView: View {
             }
         }
         .animation(reduceMotion ? .easeOut(duration: 0.15)
-                   : .spring(response: 0.34, dampingFraction: 0.86), value: tab)
+                   : .spring(response: 0.30, dampingFraction: 0.88), value: tab)
     }
 
     var brandLine: String {
@@ -1450,7 +1505,7 @@ struct ContentView: View {
                 panel {
                     SectionHeader(title: "分品牌开 ADB", subtitle: "电视上先打开网络调试")
                     brandRow("小米 / Redmi", "设置→关于→连按产品型号进开发者模式→账号与安全→开 ADB 调试和安装未知应用", [.orange, .red])
-                    brandRow("TCL / 雷鸟", "设置→关于→本机信息→遥控上下左右→更多里开 ADB；安装被拦时到设置→系统→安全/应用管理开允许安装未知应用", [.red, .pink])
+                    brandRow("TCL / 雷鸟", "设置→关于→本机信息→遥控上下左右→更多里开 ADB；安装被拦可检查主页→设置→设备偏好设置→安全性和限制→未知来源（菜单依固件可能不同）", [.red, .pink])
                     brandRow("海信 / Vidda", "设置→关于→连按版本号开开发者模式→开 ADB；工厂菜单只改指定项", [.teal, .blue])
                     brandRow("创维 / 酷开", "设置→关于→连按版本号→开发者选项→开 ADB 调试", [.green, .teal])
                     brandRow("长虹", "设置→关于→连按版本号→开发者选项→开网络调试", [.orange, .yellow])
@@ -1507,35 +1562,53 @@ struct ContentView: View {
     var installProgressCard: some View {
         let pct = Int((min(max(vm.progress, 0), 1) * 100).rounded())
         let transferring = vm.installPhase.hasPrefix("正在传输")
+        let showTransferProgress = vm.progressTotalBytes > 0 && (transferring || vm.progress >= 1)
+        let detail: String = {
+            if showTransferProgress {
+                return String(format: "已发送 %.1f MB / 总计 %.1f MB",
+                              Double(vm.progressSentBytes) / 1_048_576,
+                              Double(vm.progressTotalBytes) / 1_048_576)
+            }
+            if vm.installPhase.contains("检测") { return "只读取电视安装策略，不会修改电视设置" }
+            if vm.installPhase.contains("等待电视") { return "可能需要在电视上用遥控器确认；完成后会自动检测结果" }
+            if vm.installPhase.contains("安装器") || vm.installPhase.contains("等待你在电视") { return "正在请求电视显示系统安装器，安装权限仍由电视决定" }
+            if vm.installPhase.contains("策略禁止") { return "电视拒绝了静默安装，不会绕过设置；将尝试系统安装器" }
+            if vm.installPhase.contains("暂未检测") { return "请检查电视上是否有确认窗口；也可回到应用列表刷新" }
+            return "电视处理中，等待系统返回实际结果"
+        }()
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                if !transferring { ProgressView().tint(.cyan).scaleEffect(0.85) }
+                Image(systemName: transferring ? "arrow.up.doc" : (vm.progress >= 1 ? "checkmark.circle.fill" : "hourglass"))
+                    .foregroundStyle(transferring ? Color.cyan : (vm.progress >= 1 ? Color.green : Color.orange))
                 Text(vm.installPhase).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
                 Spacer()
-                if transferring, vm.progressTotalBytes > 0 {
-                    Text("\(pct)%").font(.system(size: 15, weight: .bold, design: .rounded)).foregroundStyle(.cyan)
+                if showTransferProgress {
+                    Text("传输 \(pct)%").font(.system(size: 14, weight: .bold, design: .rounded)).foregroundStyle(.cyan)
                 }
             }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.white.opacity(0.09))
-                    Capsule().fill(LinearGradient(colors: [.cyan, .blue, .purple],
-                                                  startPoint: .leading, endPoint: .trailing))
-                        .frame(width: max(10, geo.size.width * min(max(vm.progress, 0), 1)))
-                        .overlay(alignment: .top) {
-                            Capsule().fill(.white.opacity(0.35)).frame(height: 3).padding(.horizontal, 4).padding(.top, 1.5)
-                        }
+            if showTransferProgress {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.white.opacity(0.09))
+                        Capsule().fill(LinearGradient(colors: [.cyan, .blue, .purple],
+                                                      startPoint: .leading, endPoint: .trailing))
+                            .frame(width: geo.size.width * min(max(vm.progress, 0), 1))
+                            .overlay(alignment: .top) {
+                                if vm.progress > 0.02 {
+                                    Capsule().fill(.white.opacity(0.30)).frame(height: 2).padding(.horizontal, 4).padding(.top, 1.5)
+                                }
+                            }
+                    }
                 }
-            }
-            .frame(height: 10)
-            .animation(.easeOut(duration: 0.25), value: vm.progress)
-            if transferring, vm.progressTotalBytes > 0 {
-                Text(String(format: "已发 %.1f MB / 共 %.1f MB",
-                            Double(vm.progressSentBytes) / 1_048_576,
-                            Double(vm.progressTotalBytes) / 1_048_576))
-                    .font(.caption).foregroundStyle(.white.opacity(0.55))
+                .frame(height: 10)
+                .animation(.easeOut(duration: 0.14), value: vm.progress)
             } else {
-                Text("电视处理中，时间由电视决定").font(.caption).foregroundStyle(.white.opacity(0.55))
+                ProgressView().progressViewStyle(.linear).tint(.cyan).frame(height: 10)
+            }
+            Text(detail).font(.caption).foregroundStyle(.white.opacity(0.62))
+            if showTransferProgress && !transferring {
+                Text("100% 仅表示文件已传完，不代表电视已安装成功")
+                    .font(.caption2).foregroundStyle(.white.opacity(0.48))
             }
         }
         .padding(14)
@@ -1575,15 +1648,14 @@ struct ContentView: View {
 
     func appRow(_ pkg: String) -> some View {
         let meta = PackageInfo.meta(for: pkg)
-        let disabled = vm.disabledPackages.contains(pkg)
+        let disabled = vm.disabledPackageSet.contains(pkg)
         return VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 15, style: .continuous)
                         .fill(DS.hueGradient(pkg))
                         .frame(width: 50, height: 50)
-                        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(.white.opacity(0.3), lineWidth: 0.7))
-                        .shadow(color: .black.opacity(0.3), radius: 7, y: 4)
+                        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(.white.opacity(0.30), lineWidth: 0.7))
                     Text(String(meta.name.prefix(1))).font(.system(size: 21, weight: .bold)).foregroundStyle(.white)
                 }
                 .opacity(disabled ? 0.45 : 1)
@@ -1616,7 +1688,8 @@ struct ContentView: View {
             }
         }
         .padding(15)
-        .glassPanel(23)
+        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 23, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 23, style: .continuous).stroke(.white.opacity(0.13), lineWidth: 0.75))
     }
 
     func miniAction(_ title: String, _ symbol: String, _ color: Color, action: @escaping () -> Void) -> some View {
@@ -1630,7 +1703,7 @@ struct ContentView: View {
             .background(color.opacity(0.14), in: Capsule())
             .overlay(Capsule().stroke(color.opacity(0.3), lineWidth: 0.7))
         }
-        .buttonStyle(LiquidPress())
+        .buttonStyle(.plain)
     }
 
     func emptyState(symbol: String, title: String, desc: String) -> some View {
@@ -2016,7 +2089,7 @@ struct ContentView: View {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 3.4.1 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 3.4.2 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }
@@ -2044,27 +2117,53 @@ struct ContentView: View {
     }
 
     var logCard: some View {
-        panel {
-            HStack {
-                SectionHeader(title: "日志")
-                if !vm.log.isEmpty {
-                    GhostButton(title: "清空", symbol: "trash") { vm.log = "" }
+        LogCardView(store: vm.logStore)
+    }
+}
+
+struct LogCardView: View {
+    @ObservedObject var store: LogStore
+    @State private var followsBottom = true
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    SectionHeader(title: "日志")
+                    Spacer()
+                    if !followsBottom {
+                        GhostButton(title: "回到底部", symbol: "arrow.down.to.line") {
+                            followsBottom = true
+                            withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo("logBottom", anchor: .bottom) }
+                        }
+                    }
+                    if !store.text.isEmpty {
+                        GhostButton(title: "清空", symbol: "trash") { store.clear() }
+                    }
                 }
-            }
-            ScrollViewReader { proxy in
                 ScrollView {
-                    Text(vm.log.isEmpty ? "（暂无）" : vm.log)
+                    Text(store.text.isEmpty ? "（暂无）" : store.text)
                         .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.75))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .id("logBottom")
                 }
                 .frame(maxHeight: 220)
-                .onChange(of: vm.log) { _, _ in
-                    proxy.scrollTo("logBottom", anchor: .bottom)
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 28
+                } action: { _, atBottom in
+                    followsBottom = atBottom
+                }
+                .onChange(of: store.text) { _, _ in
+                    guard followsBottom else { return }
+                    Task { @MainActor in
+                        await Task.yield()
+                        proxy.scrollTo("logBottom", anchor: .bottom)
+                    }
                 }
                 .onAppear { proxy.scrollTo("logBottom", anchor: .bottom) }
             }
+            .padding(20).frame(maxWidth: .infinity, alignment: .leading).glassPanel()
         }
     }
 }
@@ -2168,9 +2267,9 @@ struct LaunchArcView: View {
                 shown = true; trim = 1
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { onDone() }
             } else {
-                withAnimation(.easeInOut(duration: 0.85)) { trim = 1 }
-                withAnimation(.spring(response: 0.5, dampingFraction: 0.75).delay(0.25)) { shown = true }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.25) {
+                withAnimation(.easeOut(duration: 0.72)) { trim = 1 }
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.82).delay(0.20)) { shown = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.05) {
                     withAnimation(.easeOut(duration: 0.3)) { onDone() }
                 }
             }
@@ -2180,23 +2279,17 @@ struct LaunchArcView: View {
 
 struct BreathingDot: View {
     let on: Bool
-    @State private var pulse = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         ZStack {
-            if on {
-                Circle().fill(.green.opacity(0.35)).frame(width: 18, height: 18)
-                    .scaleEffect(pulse ? 1.5 : 0.8).opacity(pulse ? 0 : 1)
-            }
-            Circle().fill(on ? Color.green : Color.white.opacity(0.3)).frame(width: 9, height: 9)
-                .shadow(color: on ? .green.opacity(0.8) : .clear, radius: 5)
+            Circle().fill(on ? Color.green.opacity(0.18) : Color.clear)
+                .frame(width: 18, height: 18)
+            Circle().fill(on ? Color.green : Color.white.opacity(0.3))
+                .frame(width: 9, height: 9)
+                .shadow(color: on ? .green.opacity(0.55) : .clear, radius: 3)
         }
         .frame(width: 18, height: 18)
-        .onAppear {
-            if !reduceMotion {
-                withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: false)) { pulse = true }
-            }
-        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: on)
     }
 }
 
