@@ -381,16 +381,16 @@ final class ADBClient {
                     throw ADBError.syncFailed("拉取数据异常过大，已中断保护")
                 }
                 while stream.count >= 8 {
-                    let id = String(decoding: stream.subdata(in: 0..<4), as: UTF8.self)
+                    let id = String(decoding: stream.prefix(4), as: UTF8.self)
                     var n: UInt32 = 0
-                    for (i, b) in stream.subdata(in: 4..<8).enumerated() { n |= UInt32(b) << UInt32(i * 8) }
+                    for (i, b) in stream.dropFirst(4).prefix(4).enumerated() { n |= UInt32(b) << UInt32(i * 8) }
                     if id == "DONE" {
                         try? await sendMessage(command: ADBCommand.clse, arg0: localID, arg1: remoteID, payload: Data())
                         return result
                     }
                     if id == "FAIL" {
                         let end = min(8 + Int(min(n, 4096)), stream.count)
-                        let reason = end > 8 ? String(decoding: stream.subdata(in: 8..<end), as: UTF8.self) : "FAIL"
+                        let reason = end > 8 ? String(decoding: stream.dropFirst(8).prefix(end - 8), as: UTF8.self) : "FAIL"
                         throw ADBError.syncFailed(reason)
                     }
                     guard n <= 16 * 1_048_576 else {
@@ -398,12 +398,12 @@ final class ADBClient {
                     }
                     guard stream.count >= 8 + Int(n) else { break }
                     if id == "DATA" {
-                        result.append(stream.subdata(in: 8..<(8 + Int(n))))
+                        result.append(Data(stream.dropFirst(8).prefix(Int(n))))
                         if result.count > 64 * 1_048_576 {
                             throw ADBError.syncFailed("拉取文件过大，已中断保护")
                         }
                     }
-                    stream.removeSubrange(0..<(8 + Int(n)))
+                    stream = Data(stream.dropFirst(8 + Int(n)))
                 }
             case ADBCommand.clse:
                 if !result.isEmpty { return result }
@@ -428,17 +428,17 @@ final class ADBClient {
         try? await sendMessage(command: ADBCommand.clse, arg0: localID, arg1: msg.arg0, payload: Data())
         let payload = msg.payload
         guard payload.count >= 4 else { throw ADBError.syncFailed("响应为空") }
-        let status = String(decoding: payload.subdata(in: 0..<4), as: UTF8.self)
+        let status = String(decoding: payload.prefix(4), as: UTF8.self)
         if status == "OKAY" { return }
         var reason = status
         if payload.count >= 8 {
             var len: UInt32 = 0
-            for (i, byte) in payload.subdata(in: 4..<8).enumerated() {
+            for (i, byte) in payload.dropFirst(4).prefix(4).enumerated() {
                 len |= UInt32(byte) << UInt32(i * 8)
             }
             let end = min(8 + Int(min(len, 4096)), payload.count)
             if end > 8 {
-                reason = String(decoding: payload.subdata(in: 8..<end), as: UTF8.self)
+                reason = String(decoding: payload.dropFirst(8).prefix(end - 8), as: UTF8.self)
             }
         }
         throw ADBError.syncFailed(reason)
@@ -487,9 +487,10 @@ final class ADBClient {
 
     private func readMessage(timeout: TimeInterval, step: String) async throws -> ADBMessage {
         let header = try await readExact(24, timeout: timeout, step: step)
+        let headerBytes = [UInt8](header)
         func le32(_ range: Range<Int>) -> UInt32 {
             var value: UInt32 = 0
-            for (i, byte) in header.subdata(in: range).enumerated() {
+            for (i, byte) in headerBytes[range].enumerated() {
                 value |= UInt32(byte) << UInt32(i * 8)
             }
             return value
@@ -532,8 +533,8 @@ final class ADBClient {
             }
             let outcome: Outcome = locked {
                 if buffer.count >= count {
-                    let data = buffer.subdata(in: 0..<count)
-                    buffer.removeSubrange(0..<count)
+                    let data = Data(buffer.prefix(count))
+                    buffer = Data(buffer.dropFirst(count))
                     return .ready(data)
                 }
                 if waiter != nil { return .busy }
@@ -605,8 +606,8 @@ final class ADBClient {
     private func drainWaiter() {
         let ready: (Waiter, Data)? = locked {
             guard let w = waiter, buffer.count >= w.count else { return nil }
-            let data = buffer.subdata(in: 0..<w.count)
-            buffer.removeSubrange(0..<w.count)
+            let data = Data(buffer.prefix(w.count))
+            buffer = Data(buffer.dropFirst(w.count))
             waiter = nil
             return (w, data)
         }
