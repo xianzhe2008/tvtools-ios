@@ -53,6 +53,20 @@ final class TVViewModel: ObservableObject {
         client.setLogHandler { [weak self] line in
             Task { @MainActor in self?.appendLog(line) }
         }
+        // UI 连接状态以 ADBClient 为准：被电视掐断立刻同步显示，
+        // 不再出现顶部已连接、功能却报未连接的不一致
+        client.setStateHandler { [weak self] connected in
+            Task { @MainActor in
+                guard let self else { return }
+                if connected {
+                    self.isConnected = true
+                    self.status = "已连接 \(self.ipAddress):5555"
+                } else if !self.isBusy {
+                    self.isConnected = false
+                    self.status = "连接已断开，点任意功能会自动重连"
+                }
+            }
+        }
         CrashLog.write("TVViewModel init 完成")
         // CI 模拟器自测钩子：-tvtools-selftest [-tvtools-host 127.0.0.1]
         let args = ProcessInfo.processInfo.arguments
@@ -269,7 +283,12 @@ final class TVViewModel: ObservableObject {
         shellLogged("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME", label: "桌面候选")
     }
     func keyEvent(_ code: Int, _ name: String) {
-        Task { _ = try? await client.shell("input keyevent \(code)"); appendLog("遥控: \(name)") }
+        Task {
+            do {
+                _ = try await client.shell("input keyevent \(code)")
+                appendLog("遥控: \(name)")
+            } catch { appendLog("遥控 \(name) 失败: \(error.localizedDescription)") }
+        }
     }
     func takeScreenshot() {
         isBusy = true
@@ -553,6 +572,42 @@ struct GlassPanel: ViewModifier {
     }
 }
 extension View { func glassPanel(_ r: CGFloat = DS.cardRadius) -> some View { modifier(GlassPanel(radius: r)) } }
+
+/// 遥控按键液态玻璃按压：玻璃高亮、液态扩散环、缩放回弹、轻震，松手恢复。
+struct LiquidPress: ButtonStyle {
+    var cornerRadius: CGFloat = 19
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed
+        configuration.label
+            .background(
+                LinearGradient(colors: [.white.opacity(pressed ? 0.38 : 0.0),
+                                        .cyan.opacity(pressed ? 0.20 : 0.0),
+                                        .purple.opacity(pressed ? 0.16 : 0.0)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                Circle()
+                    .stroke(.white.opacity(pressed ? 0.0 : 0.45), lineWidth: 1.5)
+                    .scaleEffect(pressed ? 1.9 : 0.55)
+                    .opacity(pressed ? 0 : 1)
+                    .animation(.easeOut(duration: 0.45), value: pressed)
+                    .allowsHitTesting(false))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(LinearGradient(colors: [.white.opacity(pressed ? 0.85 : 0.18),
+                                                    .white.opacity(pressed ? 0.25 : 0.04)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing),
+                            lineWidth: pressed ? 1.4 : 0.8))
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .scaleEffect(pressed ? 0.92 : 1)
+            .brightness(pressed ? 0.14 : 0)
+            .shadow(color: .cyan.opacity(pressed ? 0.45 : 0), radius: pressed ? 16 : 0, y: 4)
+            .animation(.spring(response: 0.32, dampingFraction: 0.52), value: pressed)
+            .onChange(of: pressed) { _, now in
+                if now { UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6) }
+            }
+    }
+}
 
 struct Pressable: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
@@ -1324,7 +1379,7 @@ struct ContentView: View {
                     .overlay(Circle().stroke(.white.opacity(0.4), lineWidth: 0.9))
                     .shadow(color: .blue.opacity(0.55), radius: 16, y: 7)
             }
-            .buttonStyle(Pressable()).disabled(!vm.isConnected).opacity(vm.isConnected ? 1 : 0.45)
+            .buttonStyle(LiquidPress(cornerRadius: 46)).disabled(!vm.isConnected).opacity(vm.isConnected ? 1 : 0.45)
         }
         .frame(width: 260, height: 260)
     }
@@ -1335,8 +1390,9 @@ struct ContentView: View {
                 .font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
                 .frame(width: 62, height: 62)
                 .background(.white.opacity(0.07), in: Circle())
+                .glassEffect(.regular.interactive(), in: Circle())
         }
-        .buttonStyle(Pressable()).disabled(!vm.isConnected).opacity(vm.isConnected ? 1 : 0.45)
+        .buttonStyle(LiquidPress(cornerRadius: 31)).disabled(!vm.isConnected).opacity(vm.isConnected ? 1 : 0.45)
     }
 
     func remotePill(_ title: String, _ symbol: String, _ code: Int) -> some View {
@@ -1350,7 +1406,7 @@ struct ContentView: View {
             .opacity(vm.isConnected ? 1 : 0.45)
         }
         .glassPanel(19)
-        .buttonStyle(Pressable()).disabled(!vm.isConnected)
+        .buttonStyle(LiquidPress(cornerRadius: 19)).disabled(!vm.isConnected)
     }
 
     // MARK: 更多页

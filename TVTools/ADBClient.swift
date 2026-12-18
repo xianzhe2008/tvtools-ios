@@ -78,6 +78,10 @@ final class ADBClient {
     private var connectedFlag = false
     private var banner = ""
     private var logHandler: ((String) -> Void)?
+    private var stateHandler: ((Bool) -> Void)?
+    /// 最近一次成功连接的目标，连接被电视掐断后命令自动重连用。
+    private var lastHost: String?
+    private var lastPort: UInt16 = 5555
 
     private struct Waiter {
         let id: UUID
@@ -100,6 +104,34 @@ final class ADBClient {
         locked { logHandler = handler }
     }
 
+    /// 连接状态变化回调，UI 以 ADBClient 实际状态为准，不再各记一份。
+    func setStateHandler(_ handler: @escaping (Bool) -> Void) {
+        locked { stateHandler = handler }
+    }
+
+    private func notifyState(_ connected: Bool) {
+        let handler = locked { stateHandler }
+        handler?(connected)
+    }
+
+    /// 命令前确保连着：被电视掐断（sync 失败/shell 后 TCL 常关连接）时
+    /// 自动重连最近目标一次，UI 显示已连接但命令报未连接就是这个场景。
+    private func ensureConnected() async throws {
+        if isConnected { return }
+        guard let host = locked({ lastHost }) else { throw ADBError.notConnected }
+        let port = locked { lastPort }
+        log("连接已断开，自动重连 \(host):\(port)…")
+        try await connect(host: host, port: port)
+    }
+
+    private func isRetryable(_ error: Error) -> Bool {
+        guard let e = error as? ADBError else { return false }
+        switch e {
+        case .notConnected, .connectionFailed: return true
+        default: return false
+        }
+    }
+
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock(); defer { lock.unlock() }
         return body()
@@ -113,7 +145,7 @@ final class ADBClient {
     // MARK: - 连接与认证
 
     func connect(host: String, port: UInt16 = 5555) async throws {
-        disconnect()
+        disconnect(clearTarget: false)
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw ADBError.connectionFailed("端口不合法: \(port)")
         }
@@ -160,7 +192,10 @@ final class ADBClient {
                     locked {
                         banner = text
                         connectedFlag = true
+                        lastHost = trimmed
+                        lastPort = port
                     }
+                    notifyState(true)
                     log("连接成功，电视标识: \(text.isEmpty ? "(空)" : text)")
                     return
                 case ADBCommand.auth where msg.arg0 == 1: // TOKEN
@@ -224,12 +259,13 @@ final class ADBClient {
         }
     }
 
-    func disconnect() {
+    func disconnect(clearTarget: Bool = true) {
         let (conn, pending): (NWConnection?, Waiter?) = locked {
             generation += 1
             let c = connection
             connection = nil
             connectedFlag = false
+            if clearTarget { lastHost = nil }
             buffer = Data()
             let w = waiter
             waiter = nil
@@ -237,6 +273,7 @@ final class ADBClient {
         }
         conn?.cancel()
         pending?.continuation.resume(throwing: ADBError.notConnected)
+        if clearTarget { notifyState(false) }
     }
 
     private func allocateLocalID() -> UInt32 {
@@ -249,8 +286,20 @@ final class ADBClient {
 
     // MARK: - Shell
 
-    /// 执行 shell 命令，返回合并输出文本。
+    /// 执行 shell 命令，返回合并输出文本。断线时自动重连一次再执行。
     func shell(_ command: String) async throws -> String {
+        do {
+            try await ensureConnected()
+            return try await shellRaw(command)
+        } catch {
+            guard isRetryable(error), locked({ lastHost }) != nil else { throw error }
+            log("shell 执行时连接丢失（\(error.localizedDescription)），重连后重试一次")
+            try await ensureConnected()
+            return try await shellRaw(command)
+        }
+    }
+
+    private func shellRaw(_ command: String) async throws -> String {
         guard isConnected else { throw ADBError.notConnected }
         let localID = allocateLocalID()
         var payload = Data("shell:\(command)".utf8)
@@ -285,6 +334,19 @@ final class ADBClient {
     /// exec 流式写文件，exec 再被拒则 base64 分片经 shell 解码。
     /// 所有 APK 推送入口（云端桌面/应用/游戏、本地文件）共用这条兜底。
     func pushFile(localURL: URL, remotePath: String, progress: @escaping (Double) -> Void) async throws {
+        do {
+            try await ensureConnected()
+            try await pushFileOnce(localURL: localURL, remotePath: remotePath, progress: progress)
+        } catch {
+            guard isRetryable(error), locked({ lastHost }) != nil else { throw error }
+            log("推送时连接丢失（\(error.localizedDescription)），重连后整包重试一次")
+            progress(0)
+            try await ensureConnected()
+            try await pushFileOnce(localURL: localURL, remotePath: remotePath, progress: progress)
+        }
+    }
+
+    private func pushFileOnce(localURL: URL, remotePath: String, progress: @escaping (Double) -> Void) async throws {
         guard isConnected else { throw ADBError.notConnected }
         let data = try Data(contentsOf: localURL)
         guard data.count <= 512 * 1_048_576 else {
@@ -493,6 +555,18 @@ final class ADBClient {
 
     /// 用 ADB sync RECV 把电视文件拉回为 Data（截图等）。
     func pullFile(remotePath: String) async throws -> Data {
+        do {
+            try await ensureConnected()
+            return try await pullFileRaw(remotePath: remotePath)
+        } catch {
+            guard isRetryable(error), locked({ lastHost }) != nil else { throw error }
+            log("拉取时连接丢失（\(error.localizedDescription)），重连后重试一次")
+            try await ensureConnected()
+            return try await pullFileRaw(remotePath: remotePath)
+        }
+    }
+
+    private func pullFileRaw(remotePath: String) async throws -> Data {
         guard isConnected else { throw ADBError.notConnected }
         let localID = allocateLocalID()
         var openPayload = Data("sync:".utf8)
@@ -733,8 +807,9 @@ final class ADBClient {
             }
             if isComplete || error != nil {
                 let reason = error?.localizedDescription ?? "电视关闭了连接"
-                self.log("连接结束: \(reason)")
+                self.log("连接结束: \(reason)（下次点功能会自动重连）")
                 self.locked { self.connectedFlag = false }
+                self.notifyState(false)
                 self.failWaiter(ADBError.connectionFailed(reason))
                 return
             }
