@@ -59,6 +59,29 @@ final class TVViewModel: ObservableObject {
         if args.contains("-tvtools-selftest") {
             var host = "127.0.0.1"
             if let i = args.firstIndex(of: "-tvtools-host"), i + 1 < args.count { host = args[i + 1] }
+            // 编码回归测试：模数故意做成 startIndex 非 0 的 Data 切片，
+            // 旧版 encode 在此 SIGTRAP（实机点连接闪退根因）
+            do {
+                var raw = Data([0xAA, 0xBB])
+                var modBytes = [UInt8](repeating: 0x5A, count: 256)
+                modBytes[0] = 0xC1; modBytes[255] = 0x01
+                raw.append(Data(modBytes))
+                let sliced = raw.subdata(in: 2..<258)
+                let encoded = try ADBKey.encodeAndroidRSAPublicKey(modulus: sliced, exponent: 65537)
+                let words = stride(from: 0, to: encoded.count, by: 4).map { i -> UInt32 in
+                    let b = [UInt8](encoded.dropFirst(i).prefix(4))
+                    return UInt32(b[0]) | UInt32(b[1]) << 8 | UInt32(b[2]) << 16 | UInt32(b[3]) << 24
+                }
+                let n0invOK = (words[1] &* words[2]) == 0xFFFF_FFFF
+                CrashLog.write("SELFTEST encode: len=\(encoded.count) lenField=\(words[0]) n0invOK=\(n0invOK) exp=\(words[130])")
+                if encoded.count == 524 && words[0] == 64 && n0invOK && words[130] == 65537 {
+                    CrashLog.write("SELFTEST encode PASS")
+                } else {
+                    CrashLog.write("SELFTEST encode FAIL")
+                }
+            } catch {
+                CrashLog.write("SELFTEST encode 抛错: \(error.localizedDescription)")
+            }
             CrashLog.write("SELFTEST: 1.5秒后自动连接 \(host)")
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
