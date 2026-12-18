@@ -31,16 +31,24 @@ enum CrashLog {
     }
 
     private static let formatter = ISO8601DateFormatter()
+    private static let queue = DispatchQueue(label: "crashlog", qos: .utility)
+    private static var linesSinceSync = 0
+    /// 异步落盘：每行 fsync 会卡主线程（日志刷屏时尤其明显）。
+    /// 普通日志走后台队列批量写、每 50 行 fsync 一次；
+    /// 崩溃信号处理仍同步 write+fsync，不丢最后一步。
     static func write(_ text: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        let stamp = formatter.string(from: Date())
-        let line = "[\(stamp)] \(text)\n"
-        if fd >= 0 {
-            line.withCString { ptr in
-                _ = Darwin.write(fd, ptr, strlen(ptr))
+        queue.async {
+            lock.lock()
+            defer { lock.unlock() }
+            let stamp = formatter.string(from: Date())
+            let line = "[\(stamp)] \(text)\n"
+            if fd >= 0 {
+                line.withCString { ptr in
+                    _ = Darwin.write(fd, ptr, strlen(ptr))
+                }
+                linesSinceSync += 1
+                if linesSinceSync >= 50 { linesSinceSync = 0; fsync(fd) }
             }
-            fsync(fd)
         }
     }
 

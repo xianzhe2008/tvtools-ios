@@ -151,7 +151,7 @@ final class ADBClient {
     private func isRetryable(_ error: Error) -> Bool {
         guard let e = error as? ADBError else { return false }
         switch e {
-        case .notConnected, .connectionFailed: return true
+        case .notConnected, .connectionFailed, .timeout: return true
         default: return false
         }
     }
@@ -248,7 +248,7 @@ final class ADBClient {
             throw ADBError.protocolError("认证未通过：请在电视上点“允许 USB 调试”并勾选一律允许，然后重连")
         } catch {
             log("连接失败: \(error.localizedDescription)")
-            disconnect()
+            disconnect(clearTarget: false)
             throw error
         }
     }
@@ -359,6 +359,9 @@ final class ADBClient {
                 }
                 try await sendMessage(command: ADBCommand.okay, arg0: localID, arg1: msg.arg0, payload: Data())
             case ADBCommand.clse:
+                if remoteID == 0 && output.isEmpty {
+                    throw ADBError.syncFailed("电视拒绝 shell 服务: \(command.prefix(40))")
+                }
                 try? await sendMessage(command: ADBCommand.clse, arg0: localID, arg1: remoteID, payload: Data())
                 return String(decoding: output, as: UTF8.self)
             default:
@@ -555,7 +558,7 @@ final class ADBClient {
         var openPayload = Data("sync:".utf8)
         openPayload.append(0)
         try await sendMessage(command: ADBCommand.open, arg0: localID, arg1: 0, payload: openPayload)
-        let remoteID = try await waitSyncOpen(step: "推送等电视接受 sync")
+        let remoteID = try await waitSyncOpen(localID: localID, step: "推送等电视接受 sync")
 
         func syncPacket(_ id: String, _ body: Data) -> Data {
             var packet = Data(id.utf8)
@@ -823,7 +826,7 @@ final class ADBClient {
         }
         do {
             let writeOut = try await streamWriteCollect(
-                service: "shell:pm install-write -S \(data.count) \(session) -",
+                service: "shell:pm install-write -S \(data.count) \(session) base.apk -",
                 data: data, progress: progress)
             log("install-write 回复: \(writeOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
             guard writeOut.contains("Success") else {
@@ -872,7 +875,9 @@ final class ADBClient {
         }
         log("流式喂入完成: 已发 \(offset)/\(data.count) 字节\(earlyClose ? "（电视提前关流）" : "")")
         if !earlyClose {
-            try await sendMessage(command: ADBCommand.clse, arg0: localID, arg1: remoteID, payload: Data())
+            // 关键：喂满 -S 声明的字节数后绝不能发 CLSE。ADB 流没有半关闭，
+            // CLSE 是整流拆除，adbd 会杀安装器进程，Success 输出被吞。
+            // pm 数满字节自行结束并关流，客户端只等对端 CLSE 收结果。
             var closed = false
             while !closed {
                 // 安装器落盘校验可能要一会儿，给足 120 秒
@@ -903,7 +908,7 @@ final class ADBClient {
         var openPayload = Data("sync:".utf8)
         openPayload.append(0)
         try await sendMessage(command: ADBCommand.open, arg0: localID, arg1: 0, payload: openPayload)
-        let remoteID = try await waitSyncOpen(step: "拉取等电视接受 sync")
+        let remoteID = try await waitSyncOpen(localID: localID, step: "拉取等电视接受 sync")
 
         var packet = Data("RECV".utf8)
         var len = UInt32(remotePath.utf8.count).littleEndian
@@ -964,15 +969,16 @@ final class ADBClient {
         }
     }
 
-    private func waitSyncOpen(step: String) async throws -> UInt32 {
+    private func waitSyncOpen(localID: UInt32, step: String) async throws -> UInt32 {
         while true {
             let msg = try await readMessage(timeout: 15, step: step)
-            if msg.arg1 != 0 && msg.command == ADBCommand.wrte {
-                // 其他流（如遥控长连接）的输出，确认后忽略
-                try? await sendMessage(command: ADBCommand.okay, arg0: msg.arg1, arg1: msg.arg0, payload: Data())
+            if msg.arg1 != localID {
+                if msg.command == ADBCommand.wrte {
+                    try? await sendMessage(command: ADBCommand.okay, arg0: msg.arg1, arg1: msg.arg0, payload: Data())
+                }
                 continue
             }
-            if msg.command == ADBCommand.okay && msg.arg1 != locked({ keyLocalID }) { return msg.arg0 }
+            if msg.command == ADBCommand.okay { return msg.arg0 }
             if msg.command == ADBCommand.clse { throw ADBError.syncFailed("电视拒绝 sync 服务") }
             log("\(step)：忽略意外命令 \(ADBCommand.name(msg.command))，继续等")
         }
@@ -1041,6 +1047,16 @@ final class ADBClient {
     }
 
     private func readMessage(timeout: TimeInterval, step: String) async throws -> ADBMessage {
+        do { return try await readMessageInner(timeout: timeout, step: step) }
+        catch {
+            // 超时/协议错误后缓冲区可能残留半条消息，继续用会毒化后续所有操作。
+            // 拆连接（保留重连目标），下个命令自动重连。
+            if let e = error as? ADBError, case .timeout = e { disconnect(clearTarget: false) }
+            if let e = error as? ADBError, case .protocolError = e { disconnect(clearTarget: false) }
+            throw error
+        }
+    }
+    private func readMessageInner(timeout: TimeInterval, step: String) async throws -> ADBMessage {
         let header = try await readExact(24, timeout: timeout, step: step)
         let headerBytes = [UInt8](header)
         func le32(_ range: Range<Int>) -> UInt32 {

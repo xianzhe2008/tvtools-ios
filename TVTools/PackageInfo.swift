@@ -387,7 +387,7 @@ enum PackageInfo {
         if lower.contains("launcher") || lower.contains("tvhome") || lower.contains("homeshell") || lower.contains("home") {
             return .init(name: "桌面/启动器", advice: "不要动")
         }
-        if lower.contains("ad") || lower.contains("analytics") || lower.contains("statistic") || lower.contains("push") || lower.contains("shop") || lower.contains("mall") {
+        if lower.contains(".ad.") || lower.contains("advert") || lower.contains("analytics") || lower.contains("statistic") || lower.contains("push") || lower.contains("shop") || lower.contains("mall") {
             return .init(name: "广告/统计/购物类", advice: "可删")
         }
         if lower.hasPrefix("com.android.") || lower.hasPrefix("android.") {

@@ -49,14 +49,14 @@ final class TVViewModel: ObservableObject {
         guard !logFlushScheduled else { return }
         logFlushScheduled = true
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 150_000_000)
+            try? await Task.sleep(nanoseconds: 300_000_000)
             guard let self else { return }
             self.logFlushScheduled = false
             if !self.pendingLog.isEmpty {
                 self.log += self.pendingLog
                 self.pendingLog = ""
                 // 界面只保留尾部 1.6 万字渲染，完整日志在 crash.log 文件里
-                if self.log.count > 24_000 { self.log = String(self.log.suffix(16_000)) }
+                if self.log.count > 12_000 { self.log = String(self.log.suffix(8_000)) }
             }
         }
     }
@@ -131,6 +131,9 @@ final class TVViewModel: ObservableObject {
         guard !host.isEmpty else { appendLog("先填电视 IP，或点扫描找电视"); return }
         ipAddress = host
         UserDefaults.standard.set(host, forKey: "tv_ip")
+        // 切电视清旧状态：上一台的应用列表/可写目录/SDK 不能串到新电视上
+        packages = []; disabledPackages = []; deviceInfo = []; storageRows = []
+        screenshot = nil; writableDir = nil; sdkInt = 0; brandKind = ""
         appendLog("点连接 \(host):5555，开始…")
         isBusy = true
         status = "连接中…电视弹授权框就用遥控器点允许"
@@ -500,6 +503,26 @@ final class TVViewModel: ObservableObject {
             Task { @MainActor in self?.updateProgress(f) }
         }
         appendLog("路1 流式安装结果: \(out.isEmpty ? "(无输出)" : out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
+        // 路 1.5：sync 直推 /data/local/tmp + pm install（原安卓工具同款路径）。
+        // shell 对该目录无写权限不代表 sync 不行：adbd sync 以 shell 身份写，
+        // 落盘上下文 system_server 可读，绕开 /sdcard 的 avc denied。
+        if !out.contains("Success") {
+            let tmpTarget = "/data/local/tmp/\(tempURL.lastPathComponent)"
+            do {
+                progress = 0
+                try await client.pushFile(localURL: tempURL, remotePath: tmpTarget) { [weak self] f in
+                    Task { @MainActor in self?.updateProgress(f) }
+                }
+                out = (try? await client.shell("pm install -r -t \(shellQuote(tmpTarget))")) ?? ""
+                appendLog("路1.5 sync推/data/local/tmp后pm install: \(out.isEmpty ? "(无输出)" : out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))")
+                if !out.contains("Success") {
+                    out = (try? await client.shell("cmd package install -r -t --user 0 \(shellQuote(tmpTarget))")) ?? ""
+                    appendLog("路1.5 cmd package install: \(out.isEmpty ? "(无输出)" : out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))")
+                }
+            } catch {
+                appendLog("路1.5 sync推/data/local/tmp失败（\(error.localizedDescription)），继续路2")
+            }
+        }
         // 路 2：推送落盘 + cp 多路径 + pm install
         var pushedPath: String? = nil
         if !out.contains("Success"), let dir = await probeWritableDir() {
@@ -1436,7 +1459,7 @@ struct ContentView: View {
     // MARK: 桌面页
     var desktopTab: some View {
         ScrollView(showsIndicators: false) {
-            VStack(spacing: 16) {
+            LazyVStack(spacing: 16) {
                 aerialHero
                 HStack(spacing: 10) {
                     channelChip("云端桌面", "house.fill", "desktop", [.blue, .purple])
