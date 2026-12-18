@@ -451,6 +451,112 @@ struct GlassField: View {
     }
 }
 
+// MARK: - 液态玻璃标签栏（长按/按住滑动跟手，松手落位）
+struct LiquidTabBar: View {
+    @Binding var tab: Int
+    var onSelect: (Int) -> Void
+    private let items = [("连接", "tv"), ("应用", "square.grid.2x2.fill"), ("桌面", "house.fill"),
+                         ("遥控", "appletvremote.gen4.fill"), ("更多", "ellipsis")]
+    @State private var dragX: CGFloat? = nil
+    @State private var hover: Int? = nil
+    @State private var stretch: CGFloat = 1
+    private let pad: CGFloat = 6
+    private let barHeight: CGFloat = 62
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let itemW = (w - pad * 2) / CGFloat(items.count)
+            let active = hover ?? tab
+            let pillCenter: CGFloat = {
+                if let dragX {
+                    return min(max(dragX, pad + itemW / 2), w - pad - itemW / 2)
+                }
+                return pad + itemW * (CGFloat(tab) + 0.5)
+            }()
+            ZStack(alignment: .leading) {
+                // 跟手药丸
+                Capsule()
+                    .fill(LinearGradient(colors: [.blue.opacity(0.85), .purple.opacity(0.85)],
+                                         startPoint: .leading, endPoint: .trailing))
+                    .overlay(Capsule().stroke(.white.opacity(0.35), lineWidth: 0.7))
+                    .shadow(color: .blue.opacity(0.5), radius: 10, y: 4)
+                    .frame(width: itemW - 4, height: barHeight - pad * 2)
+                    .scaleEffect(x: stretch, y: dragX == nil ? 1 : 1.07)
+                    .offset(x: pillCenter - (itemW - 4) / 2)
+                    .animation(dragX == nil
+                               ? .spring(response: 0.35, dampingFraction: 0.8)
+                               : .spring(response: 0.16, dampingFraction: 0.86),
+                               value: pillCenter)
+                    .animation(.spring(response: 0.3, dampingFraction: 0.7), value: stretch)
+                HStack(spacing: 0) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { i, item in
+                        VStack(spacing: 3) {
+                            Image(systemName: item.1).font(.system(size: 19, weight: .semibold))
+                            Text(item.0).font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(active == i ? .white : .white.opacity(0.45))
+                        .scaleEffect(active == i && dragX != nil ? 1.1 : 1)
+                        .animation(.spring(response: 0.3, dampingFraction: 0.75), value: active)
+                        .frame(width: itemW, height: barHeight)
+                        .contentShape(Rectangle())
+                    }
+                }
+            }
+            .frame(width: w, height: barHeight)
+            .modifier(TabBarGlass())
+            .contentShape(Capsule())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let idx = index(at: value.location.x, itemW: itemW)
+                        if dragX != nil, hover != idx, abs(value.translation.width) > 4 {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                        }
+                        hover = idx
+                        dragX = value.location.x
+                        let speed = abs(value.velocity.width)
+                        stretch = 1.08 + min(speed / 4000, 0.14)
+                    }
+                    .onEnded { value in
+                        let idx = index(at: value.location.x, itemW: itemW)
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                            tab = idx
+                            dragX = nil
+                            hover = nil
+                            stretch = 1
+                        }
+                        onSelect(idx)
+                    }
+            )
+        }
+        .frame(height: barHeight)
+        .padding(.horizontal, 16).padding(.bottom, 8).padding(.top, 4)
+    }
+
+    private func index(at x: CGFloat, itemW: CGFloat) -> Int {
+        min(max(Int((x - pad) / itemW), 0), items.count - 1)
+    }
+}
+
+struct TabBarGlass: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+                .glassEffect(.regular.interactive(), in: Capsule())
+                .overlay(Capsule().stroke(
+                    LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.05)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8))
+                .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
+        } else {
+            content
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.8))
+                .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
+        }
+    }
+}
+
 // MARK: - 主界面
 struct ContentView: View {
     @StateObject private var vm = TVViewModel()
@@ -458,7 +564,6 @@ struct ContentView: View {
     @State private var showingFilePicker = false
     @State private var pendingAction: (String, String)?
     @State private var pendingCatalog: (CatalogApp, Bool)?
-    @Namespace private var tabNS
 
     var body: some View {
         ZStack {
@@ -534,35 +639,9 @@ struct ContentView: View {
     }
 
     var tabBar: some View {
-        let items = [("连接", "tv"), ("应用", "square.grid.2x2.fill"), ("桌面", "house.fill"),
-                     ("遥控", "appletvremote.gen4.fill"), ("更多", "ellipsis")]
-        return HStack(spacing: 2) {
-            ForEach(Array(items.enumerated()), id: \.offset) { i, item in
-                Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.78)) { tab = i }
-                    if i == 2 && vm.catalog.isEmpty { vm.loadCatalog(channel: "desktop", title: "云端桌面") }
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: item.1).font(.system(size: 19, weight: .semibold))
-                        Text(item.0).font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(tab == i ? .white : .white.opacity(0.45))
-                    .frame(maxWidth: .infinity).padding(.vertical, 9)
-                    .background {
-                        if tab == i {
-                            Capsule().fill(LinearGradient(colors: [.blue.opacity(0.85), .purple.opacity(0.85)],
-                                                          startPoint: .leading, endPoint: .trailing))
-                                .matchedGeometryEffect(id: "tabPill", in: tabNS)
-                                .shadow(color: .blue.opacity(0.5), radius: 10, y: 4)
-                        }
-                    }
-                }
-                .buttonStyle(Pressable())
-            }
+        LiquidTabBar(tab: $tab) { i in
+            if i == 2 && vm.catalog.isEmpty { vm.loadCatalog(channel: "desktop", title: "云端桌面") }
         }
-        .padding(6)
-        .glassPanel(30)
-        .padding(.horizontal, 16).padding(.bottom, 8).padding(.top, 4)
     }
 
     func panel<Content: View>(@ViewBuilder content: () -> Content) -> some View {
