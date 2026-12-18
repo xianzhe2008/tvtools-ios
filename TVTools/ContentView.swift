@@ -20,6 +20,13 @@ final class TVViewModel: ObservableObject {
     @Published var catalogTitle = ""
     @Published var screenshot: UIImage?
     @Published var progress: Double = 0
+    @Published var pushText = ""
+    @Published var pushLink = ""
+    @Published var brightness: Double = 160
+    @Published var volume: Double = 10
+    @Published var storageRows: [(String, Double, String)] = []
+    @Published var exportText: String? = nil
+    @Published var favorites: [String] = UserDefaults.standard.stringArray(forKey: "fav_cmds") ?? []
     let client = ADBClient()
     static let cloudBase = "https://tvdesktop-tools.app.workbuddy.host/"
     static let shareCode = "AYDOJGBW5N"
@@ -284,6 +291,116 @@ final class TVViewModel: ObservableObject {
             isBusy = false; progress = 0
         }
     }
+    // MARK: v3.3 丰富化
+    func shellQuote(_ t: String) -> String { "'" + t.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+    func sendTextToTV() {
+        let t = pushText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        let isASCII = t.allSatisfy { $0.isASCII }
+        if isASCII {
+            let esc = t.replacingOccurrences(of: " ", with: "%s")
+            shellLogged("input text \(shellQuote(esc))", label: "文字已发送")
+        } else {
+            // 中文走 ADBKeyboard 广播（电视装有该输入法时生效），并尝试 input text 兜底
+            let b64 = Data(t.utf8).base64EncodedString()
+            shellLogged("am broadcast -a ADB_INPUT_B64 --es msg \(shellQuote(b64)); input text \(shellQuote(t.replacingOccurrences(of: " ", with: "%s")))",
+                        label: "中文已发送（若电视没上字：需在电视安装并启用 ADBKeyboard 输入法，或改发英文/拼音）")
+        }
+    }
+    func openLinkOnTV() {
+        var u = pushLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !u.isEmpty else { return }
+        if !u.contains("://") { u = "https://" + u }
+        shellLogged("am start -a android.intent.action.VIEW -d \(shellQuote(u))", label: "已在电视打开链接")
+    }
+    func setBrightness() {
+        shellLogged("settings put system screen_brightness_mode 0; settings put system screen_brightness \(Int(brightness))",
+                    label: "亮度 \(Int(brightness))/255（部分电视背光不听系统亮度）")
+    }
+    func setVolume() {
+        shellLogged("cmd media_session volume --stream 3 --set \(Int(volume))", label: "音量 \(Int(volume))")
+    }
+    func sleepTimer(minutes: Int) {
+        shellLogged("nohup sh -c 'sleep \(minutes * 60); input keyevent 223' >/dev/null 2>&1 & echo ok",
+                    label: "\(minutes) 分钟后息屏已设定（电视重启则失效）")
+    }
+    func loadStorage() {
+        isBusy = true
+        Task {
+            var rows: [(String, Double, String)] = []
+            for (label, path) in [("数据分区", "/data"), ("系统分区", "/system"), ("缓存分区", "/cache")] {
+                if let out = try? await client.shell("df -k \(path) | tail -1") {
+                    let parts = out.split(separator: " ").map(String.init)
+                    // df -k: Filesystem 1K-blocks Used Available Use% Mounted
+                    if parts.count >= 5, let total = Double(parts[1]), let used = Double(parts[2]), total > 0 {
+                        let gb = { (kb: Double) in String(format: "%.1fG", kb / 1048576) }
+                        rows.append((label, used / total, "\(gb(used)) / \(gb(total)) · \(parts[4])"))
+                    }
+                }
+            }
+            storageRows = rows
+            appendLog(rows.isEmpty ? "存储读取失败" : "存储详情已更新")
+            isBusy = false
+        }
+    }
+    var batchCandidates: [String] {
+        packages.filter { PackageInfo.meta(for: $0).advice == "可删" && !disabledPackages.contains($0) }
+    }
+    func batchDisable() {
+        let list = batchCandidates
+        guard !list.isEmpty else { appendLog("没有可批量停用的广告预装（先列出全部应用）"); return }
+        isBusy = true
+        Task {
+            var ok = 0
+            for pkg in list {
+                let out = (try? await client.shell("pm disable-user --user 0 \(pkg)")) ?? ""
+                if out.contains("disabled") || out.contains("new state") { ok += 1 }
+                appendLog("停用 \(PackageInfo.meta(for: pkg).name) (\(pkg)): \(out.isEmpty ? "(无输出)" : out)")
+            }
+            appendLog("批量停用完成：\(ok)/\(list.count) 成功。误停的在应用页点启用即可恢复。")
+            isBusy = false
+            loadPackages()
+        }
+    }
+    func restoreFactoryDesktop() {
+        isBusy = true
+        Task {
+            let thirdParty = ["app.orchard.tv", "app.orchard.tv.lite"]
+            for pkg in thirdParty where packages.contains(pkg) {
+                _ = try? await client.shell("settings put secure enabled_accessibility_services ''")
+                let out = (try? await client.shell("pm disable-user --user 0 \(pkg)")) ?? ""
+                appendLog("停用第三方桌面 \(pkg): \(out.isEmpty ? "(无输出)" : out)")
+            }
+            // 恢复被停用的原厂桌面候选（谨慎标签的 launcher 类）
+            for pkg in disabledPackages where PackageInfo.meta(for: pkg).name.contains("桌面") {
+                _ = try? await client.shell("pm enable \(pkg)")
+                appendLog("已启用桌面候选 \(pkg)")
+            }
+            _ = try? await client.shell("input keyevent 3")
+            appendLog("已按主页键。若仍进第三方桌面：电视设置→应用→默认应用里选回原厂桌面，或卸载第三方桌面。")
+            isBusy = false
+            await loadDeviceInfo()
+        }
+    }
+    func makeExport() {
+        guard !packages.isEmpty else { appendLog("先列出全部应用再导出"); return }
+        var lines = ["TV桌面工具 · 已装应用清单", "品牌型号: \(deviceInfo.first(where: { $0.0 == "品牌" })?.1 ?? "") \(deviceInfo.first(where: { $0.0 == "型号" })?.1 ?? "")", "共 \(packages.count) 个，已停用 \(disabledPackages.count) 个", ""]
+        for pkg in packages {
+            let m = PackageInfo.meta(for: pkg)
+            lines.append("\(m.name)\t\(pkg)\t\(m.advice)\(disabledPackages.contains(pkg) ? "\t已停用" : "")")
+        }
+        exportText = lines.joined(separator: "\n")
+    }
+    func addFavorite() {
+        let c = command.trimmingCharacters(in: .whitespaces)
+        guard !c.isEmpty, !favorites.contains(c) else { return }
+        favorites.append(c)
+        UserDefaults.standard.set(favorites, forKey: "fav_cmds")
+    }
+    func removeFavorite(_ c: String) {
+        favorites.removeAll { $0 == c }
+        UserDefaults.standard.set(favorites, forKey: "fav_cmds")
+    }
     func maintenance(_ kind: String) {
         switch kind {
         case "trim": shellLogged("pm trim-caches 1024M", label: "清理缓存")
@@ -470,11 +587,15 @@ struct LiquidTabBar: View {
             let w = geo.size.width
             let itemW = (w - pad * 2) / CGFloat(items.count)
             let active = hover ?? tab
+            // 药丸放大后的实际半宽，中心钳在容器内边距内，靠边标签放大时自动向内收，不越界
+            let pillBaseW = itemW - 4
+            let pillScaleX = stretch * (pressed ? 1.06 : 1)
+            let pillHalf = pillBaseW * pillScaleX / 2
+            let minCenter = pad + 2 + pillHalf
+            let maxCenter = w - pad - 2 - pillHalf
             let pillCenter: CGFloat = {
-                if let dragX {
-                    return min(max(dragX, pad + itemW / 2), w - pad - itemW / 2)
-                }
-                return pad + itemW * (CGFloat(tab) + 0.5)
+                let raw = dragX ?? (pad + itemW * (CGFloat(tab) + 0.5))
+                return min(max(raw, minCenter), max(minCenter, maxCenter))
             }()
             ZStack(alignment: .leading) {
                 // 跟手药丸
@@ -483,10 +604,10 @@ struct LiquidTabBar: View {
                                          startPoint: .leading, endPoint: .trailing))
                     .overlay(Capsule().stroke(.white.opacity(0.35), lineWidth: 0.7))
                     .shadow(color: .blue.opacity(0.5), radius: 10, y: 4)
-                    .frame(width: itemW - 4, height: barHeight - pad * 2)
-                    .scaleEffect(x: stretch * (pressed ? 1.06 : 1),
+                    .frame(width: pillBaseW, height: barHeight - pad * 2)
+                    .scaleEffect(x: pillScaleX,
                                  y: pressed ? 1.12 : (dragX == nil ? 1 : 1.07))
-                    .offset(x: pillCenter - (itemW - 4) / 2)
+                    .offset(x: pillCenter - pillBaseW / 2)
                     .animation(dragX == nil
                                ? .spring(response: 0.35, dampingFraction: 0.8)
                                : .spring(response: 0.16, dampingFraction: 0.86),
@@ -581,6 +702,8 @@ struct ContentView: View {
     @State private var showingAppreciation = false
     @State private var pendingAction: (String, String)?
     @State private var pendingCatalog: (CatalogApp, Bool)?
+    @State private var showBatchConfirm = false
+    @State private var showRestoreConfirm = false
 
     var body: some View {
         ZStack {
@@ -612,6 +735,20 @@ struct ContentView: View {
             }
         } message: {
             Text(pendingAction.map { "\($0.1) \($0.0)\n\(PackageInfo.meta(for: $0.0).name) · 建议：\(PackageInfo.meta(for: $0.0).advice)\n警告：若这是唯一原厂桌面，动完主页键无处可去、黑屏反复闪，小米等机型尤其别动原厂桌面。先装好替代桌面。停用≠卸载，停用被拒绝不会自动改卸载。" } ?? "")
+        }
+        .alert("批量停用广告预装？", isPresented: $showBatchConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("全部停用", role: .destructive) { vm.batchDisable() }
+        } message: {
+            Text("将停用以下 \(vm.batchCandidates.count) 个标为可删的预装（受保护包已跳过，停用可恢复）：\n" +
+                 vm.batchCandidates.prefix(15).map { "· \(PackageInfo.meta(for: $0).name)" }.joined(separator: "\n") +
+                 (vm.batchCandidates.count > 15 ? "\n…等共 \(vm.batchCandidates.count) 个" : ""))
+        }
+        .alert("还原原厂桌面？", isPresented: $showRestoreConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("还原", role: .destructive) { vm.restoreFactoryDesktop() }
+        } message: {
+            Text("将停用第三方桌面（Aerial 等）并启用被停用的原厂桌面候选，然后按主页键。第三方桌面数据保留，应用页点启用可切回。")
         }
         .alert("安装到电视？", isPresented: Binding(get: { pendingCatalog != nil }, set: { if !$0 { pendingCatalog = nil } })) {
             Button("取消", role: .cancel) { pendingCatalog = nil }
@@ -1038,6 +1175,41 @@ struct ContentView: View {
                     }
                 }
                 .animation(.spring(response: 0.45, dampingFraction: 0.85), value: vm.screenshot != nil)
+                panel {
+                    SectionHeader(title: "文字 / 链接推送", subtitle: "手机打字，电视上屏")
+                    GlassField(placeholder: "要发到电视的文字（搜索框先点出键盘）", text: $vm.pushText, symbol: "keyboard")
+                    PrimaryButton(title: "发送文字到电视", symbol: "paperplane.fill", colors: [.teal, .green],
+                                  disabled: !vm.isConnected || vm.pushText.isEmpty) { vm.sendTextToTV() }
+                    Text("英文直达；中文需电视装有 ADBKeyboard 输入法，否则可能不上字。")
+                        .font(.caption).foregroundStyle(.white.opacity(0.5))
+                    GlassField(placeholder: "链接，如 bilibili.com", text: $vm.pushLink, symbol: "link")
+                    GhostButton(title: "在电视打开链接", symbol: "safari.fill",
+                                disabled: !vm.isConnected || vm.pushLink.isEmpty) { vm.openLinkOnTV() }
+                }
+                panel {
+                    SectionHeader(title: "电视控制", subtitle: "息屏 · 亮度 · 音量 · 信号源 · 定时")
+                    HStack(spacing: 10) {
+                        remotePill("息屏", "moon.fill", 223)
+                        remotePill("亮屏", "sun.max.fill", 224)
+                        remotePill("信号源", "rectangle.on.rectangle", 178)
+                    }
+                    HStack(spacing: 10) {
+                        Image(systemName: "sun.min.fill").foregroundStyle(.white.opacity(0.6))
+                        Slider(value: $vm.brightness, in: 10...255, step: 5) { if !$0 { vm.setBrightness() } }
+                            .tint(.orange).disabled(!vm.isConnected)
+                        Image(systemName: "sun.max.fill").foregroundStyle(.orange)
+                    }
+                    HStack(spacing: 10) {
+                        Image(systemName: "speaker.fill").foregroundStyle(.white.opacity(0.6))
+                        Slider(value: $vm.volume, in: 0...30, step: 1) { if !$0 { vm.setVolume() } }
+                            .tint(.cyan).disabled(!vm.isConnected)
+                        Image(systemName: "speaker.wave.3.fill").foregroundStyle(.cyan)
+                    }
+                    HStack(spacing: 10) {
+                        GhostButton(title: "30分钟后息屏", symbol: "timer", disabled: !vm.isConnected) { vm.sleepTimer(minutes: 30) }
+                        GhostButton(title: "1小时后息屏", symbol: "timer", disabled: !vm.isConnected) { vm.sleepTimer(minutes: 60) }
+                    }
+                }
                 logCard
             }
             .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 18)
@@ -1102,8 +1274,12 @@ struct ContentView: View {
                 panel {
                     SectionHeader(title: "Shell 命令", subtitle: "高级玩家通道")
                     GlassField(placeholder: "如 getprop ro.product.model", text: $vm.command, symbol: "terminal.fill")
-                    PrimaryButton(title: "执行命令", symbol: "play.fill", colors: [.indigo, .blue],
-                                  disabled: !vm.isConnected || vm.isBusy) { vm.runCommand() }
+                    HStack(spacing: 10) {
+                        PrimaryButton(title: "执行命令", symbol: "play.fill", colors: [.indigo, .blue],
+                                      disabled: !vm.isConnected || vm.isBusy) { vm.runCommand() }
+                        GhostButton(title: "收藏", symbol: "star.fill",
+                                    disabled: vm.command.trimmingCharacters(in: .whitespaces).isEmpty) { vm.addFavorite() }
+                    }
                 }
                 panel {
                     SectionHeader(title: "维护")
@@ -1114,6 +1290,78 @@ struct ContentView: View {
                     }
                     Text("用完关掉电视网络调试，避免同网他人连接。开机广告是固件播的，换桌面去不掉。")
                         .font(.caption).foregroundStyle(.white.opacity(0.5))
+                }
+                panel {
+                    SectionHeader(title: "存储详情", subtitle: "分区占用一览")
+                    PrimaryButton(title: "读取存储占用", symbol: "internaldrive.fill", colors: [.indigo, .purple],
+                                  disabled: !vm.isConnected || vm.isBusy) { vm.loadStorage() }
+                    ForEach(vm.storageRows, id: \.0) { row in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(row.0).font(.subheadline.bold())
+                                Spacer()
+                                Text(row.2).font(.caption).foregroundStyle(.white.opacity(0.6))
+                            }
+                            GeometryReader { g in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(.white.opacity(0.10)).frame(height: 10)
+                                    Capsule().fill(LinearGradient(colors: row.1 > 0.85 ? [.red, .orange] : [.cyan, .blue],
+                                                                   startPoint: .leading, endPoint: .trailing))
+                                        .frame(width: max(10, g.size.width * row.1), height: 10)
+                                }
+                            }
+                            .frame(height: 10)
+                        }
+                    }
+                    GhostButton(title: "一键清理缓存", symbol: "sparkles", disabled: !vm.isConnected || vm.isBusy) { vm.maintenance("trim") }
+                }
+                panel {
+                    SectionHeader(title: "批量清理 / 导出", subtitle: "广告预装一键停用，清单可分享")
+                    HStack(spacing: 10) {
+                        PrimaryButton(title: "批量停用可删预装", symbol: "wand.and.stars", colors: [.orange, .red],
+                                      disabled: !vm.isConnected || vm.isBusy || vm.packages.isEmpty) { showBatchConfirm = true }
+                        GhostButton(title: "导出应用清单", symbol: "square.and.arrow.up",
+                                    disabled: vm.packages.isEmpty) { vm.makeExport() }
+                    }
+                    if let text = vm.exportText {
+                        ShareLink(item: text) {
+                            Label("分享清单（\(vm.packages.count) 个应用）", systemImage: "doc.text.fill")
+                                .font(.system(size: 15, weight: .semibold)).foregroundStyle(.cyan)
+                        }
+                    }
+                    Text("先在应用页列出全部应用。批量只停用标为可删的，受保护包跳过，停用可恢复。")
+                        .font(.caption).foregroundStyle(.white.opacity(0.5))
+                }
+                panel {
+                    SectionHeader(title: "桌面还原", subtitle: "切回原厂桌面")
+                    PrimaryButton(title: "一键还原原厂桌面", symbol: "arrow.uturn.backward.circle.fill",
+                                  colors: [.purple, .indigo],
+                                  disabled: !vm.isConnected || vm.isBusy) { showRestoreConfirm = true }
+                }
+                panel {
+                    SectionHeader(title: "快捷命令库", subtitle: "收藏常用命令，一键执行")
+                    if vm.favorites.isEmpty {
+                        Text("在上方 Shell 命令里填好命令，点收藏加入这里。")
+                            .font(.caption).foregroundStyle(.white.opacity(0.5))
+                    }
+                    ForEach(vm.favorites, id: \.self) { cmd in
+                        HStack(spacing: 10) {
+                            Button { vm.shellLogged(cmd) } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "play.circle.fill").foregroundStyle(.cyan)
+                                    Text(cmd).font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(.white).lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(Pressable()).disabled(!vm.isConnected)
+                            Spacer()
+                            Button { vm.removeFavorite(cmd) } label: {
+                                Image(systemName: "trash").foregroundStyle(.red.opacity(0.8))
+                            }
+                        }
+                        .padding(11)
+                        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    }
                 }
                 panel {
                     SectionHeader(title: "赞赏支持", subtitle: "这个工具帮到你的话，请作者喝杯咖啡")
@@ -1137,7 +1385,7 @@ struct ContentView: View {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 3.2 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 3.3 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }
