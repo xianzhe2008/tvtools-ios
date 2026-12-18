@@ -1,0 +1,228 @@
+import Foundation
+import Security
+
+enum ADBKeyError: Error, LocalizedError {
+    case generateFailed(String)
+    case signFailed(String)
+    case parseFailed
+    var errorDescription: String? {
+        switch self {
+        case .generateFailed(let m): return "生成 RSA 密钥失败: \(m)"
+        case .signFailed(let m): return "签名失败: \(m)"
+        case .parseFailed: return "解析 RSA 公钥失败"
+        }
+    }
+}
+
+/// ADB RSA 密钥：2048 位，私钥存 Keychain（通用密码项），公钥按 Android RSAPublicKey 结构编码。
+final class ADBKey {
+    private let privateKey: SecKey
+    private let keychainAccount = "adb-rsa-private-key"
+
+    init() throws {
+        if let existing = ADBKey.loadFromKeychain(account: keychainAccount) {
+            privateKey = existing
+        } else {
+            let attrs: [String: Any] = [
+                kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+                kSecAttrKeySizeInBits as String: 2048,
+                kSecPrivateKeyAttrs as String: [
+                    kSecAttrIsPermanent as String: false
+                ]
+            ]
+            var error: Unmanaged<CFError>?
+            guard let key = SecKeyCreateRandomKey(attrs as CFDictionary, &error) else {
+                throw ADBKeyError.generateFailed(error?.takeRetainedValue().localizedDescription ?? "unknown")
+            }
+            privateKey = key
+            ADBKey.saveToKeychain(key: key, account: keychainAccount)
+        }
+    }
+
+    /// 对 AUTH token（20 字节 SHA1 摘要）做 PKCS#1 v1.5 SHA1 签名。
+    func sign(token: Data) throws -> Data {
+        var error: Unmanaged<CFError>?
+        guard let sig = SecKeyCreateSignature(
+            privateKey,
+            .rsaSignatureDigestPKCS1v15SHA1,
+            token as CFData,
+            &error
+        ) else {
+            throw ADBKeyError.signFailed(error?.takeRetainedValue().localizedDescription ?? "unknown")
+        }
+        return sig as Data
+    }
+
+    /// Android ADB 公钥格式：base64(RSAPublicKey 结构) + " 名称\0"
+    func androidPublicKeyPayload(name: String = "tvtools@iphone") throws -> Data {
+        guard let publicKey = SecKeyCopyPublicKey(privateKey),
+              let derCF = SecKeyCopyExternalRepresentation(publicKey, nil) else {
+            throw ADBKeyError.parseFailed
+        }
+        let (modulus, exponent) = try ADBKey.parseRSAPublicKeyDER(derCF as Data)
+        let structData = try ADBKey.encodeAndroidRSAPublicKey(modulus: modulus, exponent: exponent)
+        var payload = Data(structData.base64EncodedString().utf8)
+        payload.append(Data(" \(name)".utf8))
+        payload.append(0)
+        return payload
+    }
+
+    // MARK: - DER 解析（PKCS#1 RSAPublicKey: SEQUENCE { INTEGER n, INTEGER e }）
+
+    static func parseRSAPublicKeyDER(_ der: Data) throws -> (modulus: Data, exponent: UInt32) {
+        var offset = 0
+        func readByte() throws -> UInt8 {
+            guard offset < der.count else { throw ADBKeyError.parseFailed }
+            defer { offset += 1 }
+            return der[offset]
+        }
+        func readLength() throws -> Int {
+            let first = try readByte()
+            if first & 0x80 == 0 { return Int(first) }
+            let count = Int(first & 0x7f)
+            guard count > 0, count <= 4 else { throw ADBKeyError.parseFailed }
+            var length = 0
+            for _ in 0..<count {
+                length = (length << 8) | Int(try readByte())
+            }
+            return length
+        }
+        func readInteger() throws -> Data {
+            guard try readByte() == 0x02 else { throw ADBKeyError.parseFailed }
+            let length = try readLength()
+            guard offset + length <= der.count else { throw ADBKeyError.parseFailed }
+            let value = der.subdata(in: offset..<(offset + length))
+            offset += length
+            return value
+        }
+        guard try readByte() == 0x30 else { throw ADBKeyError.parseFailed }
+        _ = try readLength()
+        var modulus = try readInteger()
+        // 去掉符号位前导 0x00
+        while modulus.count > 1, modulus.first == 0 {
+            modulus.removeFirst()
+        }
+        let exponentData = try readInteger()
+        var exponent: UInt32 = 0
+        for byte in exponentData {
+            exponent = (exponent << 8) | UInt32(byte)
+        }
+        guard modulus.count == 256 else { throw ADBKeyError.parseFailed }
+        return (modulus, exponent)
+    }
+
+    // MARK: - Android RSAPublicKey 结构编码
+    // struct { uint32 len; uint32 n0inv; uint32 n[64]; uint32 rr[64]; int32 exponent; } 小端
+
+    static func encodeAndroidRSAPublicKey(modulus: Data, exponent: UInt32) throws -> Data {
+        let wordCount = 64
+        // 大端 modulus -> 小端 UInt32 数组（n[0] 为最低位）
+        var n = [UInt32](repeating: 0, count: wordCount)
+        for i in 0..<wordCount {
+            var word: UInt32 = 0
+            for j in 0..<4 {
+                let byteIndex = modulus.count - 1 - (i * 4 + j)
+                if byteIndex >= 0 {
+                    word |= UInt32(modulus[byteIndex]) << UInt32(j * 8)
+                }
+            }
+            n[i] = word
+        }
+        // n0inv = -n[0]^{-1} mod 2^32（牛顿迭代）
+        var inv: UInt32 = 1
+        for _ in 0..<5 {
+            inv = inv &* (2 &- n[0] &* inv)
+        }
+        let n0inv = 0 &- inv
+        // rr = (2^(32*64))^2 mod n，即 2^4096 mod n，逐位倍增取模
+        let rr = modPowerOfTwo(exponent: 4096, modulus: n)
+
+        var out = Data()
+        func appendLE(_ value: UInt32) {
+            var v = value.littleEndian
+            withUnsafeBytes(of: &v) { out.append(contentsOf: $0) }
+        }
+        appendLE(UInt32(wordCount))
+        appendLE(n0inv)
+        for word in n { appendLE(word) }
+        for word in rr { appendLE(word) }
+        appendLE(exponent)
+        return out
+    }
+
+    /// 计算 2^exponent mod modulus（modulus 为小端 UInt32 数组，最高位非零）
+    static func modPowerOfTwo(exponent: Int, modulus: [UInt32]) -> [UInt32] {
+        var result = [UInt32](repeating: 0, count: modulus.count)
+        result[0] = 1
+        for _ in 0..<exponent {
+            // result *= 2
+            var carry: UInt32 = 0
+            for i in 0..<result.count {
+                let newCarry = result[i] >> 31
+                result[i] = (result[i] << 1) | carry
+                carry = newCarry
+            }
+            // 若 result >= modulus 或溢出，减 modulus
+            if carry != 0 || !isLess(result, modulus) {
+                result = subtract(result, modulus)
+            }
+        }
+        return result
+    }
+
+    static func isLess(_ a: [UInt32], _ b: [UInt32]) -> Bool {
+        for i in stride(from: a.count - 1, through: 0, by: -1) {
+            if a[i] != b[i] { return a[i] < b[i] }
+        }
+        return false
+    }
+
+    static func subtract(_ a: [UInt32], _ b: [UInt32]) -> [UInt32] {
+        var result = [UInt32](repeating: 0, count: a.count)
+        var borrow: Int64 = 0
+        for i in 0..<a.count {
+            let diff = Int64(a[i]) - Int64(b[i]) - borrow
+            if diff < 0 {
+                result[i] = UInt32(diff + (1 << 32))
+                borrow = 1
+            } else {
+                result[i] = UInt32(diff)
+                borrow = 0
+            }
+        }
+        return result
+    }
+
+    // MARK: - Keychain 存取私钥（外部表示形式）
+
+    private static func saveToKeychain(key: SecKey, account: String) {
+        guard let dataCF = SecKeyCopyExternalRepresentation(key, nil) else { return }
+        let data = dataCF as Data
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        SecItemDelete(query as CFDictionary)
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    private static func loadFromKeychain(account: String) -> SecKey? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        let attrs: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecAttrKeySizeInBits as String: 2048
+        ]
+        return SecKeyCreateWithData(data as CFData, attrs as CFDictionary, nil)
+    }
+}

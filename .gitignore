@@ -1,0 +1,5 @@
+build/
+Payload/
+*.ipa
+TVTools.xcodeproj/
+.DS_Store

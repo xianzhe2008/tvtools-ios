@@ -1,0 +1,44 @@
+name: TVTools
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+targets:
+  TVTools:
+    type: application
+    platform: iOS
+    sources:
+      - path: TVTools
+    info:
+      path: TVTools/Info.plist
+      properties:
+        CFBundleDisplayName: TV桌面工具
+        UILaunchStoryboardName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        NSLocalNetworkUsageDescription: 需要访问局域网，才能通过 ADB 无线连接同一 Wi-Fi 下的电视。
+        NSBonjourServices:
+          - _adb._tcp
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.tvtools
+        TARGETED_DEVICE_FAMILY: "1,2"
+schemes:
+  TVTools:
+    build:
+      targets:
+        TVTools: all
+    run:
+      config: Debug
+    archive:
+      config: Release
