@@ -460,6 +460,8 @@ struct LiquidTabBar: View {
     @State private var dragX: CGFloat? = nil
     @State private var hover: Int? = nil
     @State private var stretch: CGFloat = 1
+    @State private var pressed = false
+    @State private var sliding = false
     private let pad: CGFloat = 6
     private let barHeight: CGFloat = 62
 
@@ -482,7 +484,8 @@ struct LiquidTabBar: View {
                     .overlay(Capsule().stroke(.white.opacity(0.35), lineWidth: 0.7))
                     .shadow(color: .blue.opacity(0.5), radius: 10, y: 4)
                     .frame(width: itemW - 4, height: barHeight - pad * 2)
-                    .scaleEffect(x: stretch, y: dragX == nil ? 1 : 1.07)
+                    .scaleEffect(x: stretch * (pressed ? 1.06 : 1),
+                                 y: pressed ? 1.12 : (dragX == nil ? 1 : 1.07))
                     .offset(x: pillCenter - (itemW - 4) / 2)
                     .animation(dragX == nil
                                ? .spring(response: 0.35, dampingFraction: 0.8)
@@ -504,13 +507,22 @@ struct LiquidTabBar: View {
                 }
             }
             .frame(width: w, height: barHeight)
+            .scaleEffect(pressed ? 1.015 : 1)
+            .animation(.spring(response: 0.32, dampingFraction: 0.72), value: pressed)
             .modifier(TabBarGlass())
             .contentShape(Capsule())
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
+                        if !pressed {
+                            pressed = true
+                            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.55)
+                        }
+                        // 点按（位移小）不抢药丸，让它自己滑过去；位移够了才进入长按滑动跟手
+                        if abs(value.translation.width) > 7 { sliding = true }
+                        guard sliding else { return }
                         let idx = index(at: value.location.x, itemW: itemW)
-                        if dragX != nil, hover != idx, abs(value.translation.width) > 4 {
+                        if hover != nil, hover != idx {
                             UISelectionFeedbackGenerator().selectionChanged()
                         }
                         hover = idx
@@ -519,12 +531,16 @@ struct LiquidTabBar: View {
                         stretch = 1.08 + min(speed / 4000, 0.14)
                     }
                     .onEnded { value in
-                        let idx = index(at: value.location.x, itemW: itemW)
+                        // 用预测落点定格，快速甩动也能落到目标标签，手感对标原生
+                        let landing = sliding ? value.predictedEndLocation.x : value.location.x
+                        let idx = index(at: landing, itemW: itemW)
                         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                             tab = idx
                             dragX = nil
                             hover = nil
                             stretch = 1
+                            pressed = false
+                            sliding = false
                         }
                         onSelect(idx)
                     }
@@ -562,6 +578,7 @@ struct ContentView: View {
     @StateObject private var vm = TVViewModel()
     @State private var tab = 0
     @State private var showingFilePicker = false
+    @State private var showingAppreciation = false
     @State private var pendingAction: (String, String)?
     @State private var pendingCatalog: (CatalogApp, Bool)?
 
@@ -582,6 +599,7 @@ struct ContentView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .fullScreenCover(isPresented: $showingAppreciation) { AppreciationView() }
         .sensoryFeedback(.selection, trigger: tab)
         .fileImporter(isPresented: $showingFilePicker, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first { vm.installAPK(url: url) }
@@ -1098,7 +1116,23 @@ struct ContentView: View {
                         .font(.caption).foregroundStyle(.white.opacity(0.5))
                 }
                 panel {
-                    SectionHeader(title: "关于 v3")
+                    SectionHeader(title: "赞赏支持", subtitle: "这个工具帮到你的话，请作者喝杯咖啡")
+                    Button { showingAppreciation = true } label: {
+                        HStack(spacing: 12) {
+                            IconBadge(symbol: "heart.fill", colors: [.pink, .orange], size: 44)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("打开赞赏码").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                                Text("微信扫一扫 · 金额随意 · 谢谢你").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(.white.opacity(0.4))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(Pressable())
+                }
+                panel {
+                    SectionHeader(title: "关于 v3.2")
                     Text("tvOS 影院风界面 · 液态玻璃 · 极光底色 · 悬浮胶囊标签栏 · 局域网扫描 · 设备识别 · 371 条预装包中文对照与删除建议 · 云端桌面/应用/游戏厅 · 一键换 Aerial 桌面 · 圆形遥控盘 · 电视截图。Aerial 为开源 MIT 项目，借鉴设计不复制代码。云端清单来源为原工具接口。")
                         .font(.caption).foregroundStyle(.white.opacity(0.55))
                 }
@@ -1139,6 +1173,67 @@ struct ContentView: View {
             }
             .frame(maxHeight: 220)
         }
+    }
+}
+
+// MARK: - 赞赏页
+struct AppreciationView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var saved = false
+
+    var body: some View {
+        ZStack {
+            AuroraBackground()
+            VStack(spacing: 20) {
+                HStack {
+                    Spacer()
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
+                }
+                Spacer()
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 34))
+                    .foregroundStyle(LinearGradient(colors: [.pink, .orange],
+                                                    startPoint: .topLeading, endPoint: .bottomTrailing))
+                Text("谢谢你的支持")
+                    .font(.system(size: 26, weight: .bold)).tracking(-0.4).foregroundStyle(.white)
+                Text("这个工具是免费做的，帮到你的话\n扫码请作者喝杯咖啡，金额随意。")
+                    .font(.subheadline).foregroundStyle(.white.opacity(0.65))
+                    .multilineTextAlignment(.center)
+                Image("Appreciation")
+                    .resizable().scaledToFit()
+                    .frame(maxWidth: 320)
+                    .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .stroke(.white.opacity(0.18), lineWidth: 0.8))
+                    .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
+                Text("微信扫一扫赞赏")
+                    .font(.caption).foregroundStyle(.white.opacity(0.5))
+                Button {
+                    if let img = UIImage(named: "Appreciation") {
+                        UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+                        saved = true
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    }
+                } label: {
+                    Label(saved ? "已保存到相册" : "保存赞赏码到相册",
+                          systemImage: saved ? "checkmark.circle.fill" : "square.and.arrow.down")
+                        .font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
+                        .padding(.horizontal, 26).padding(.vertical, 14)
+                        .background(LinearGradient(colors: [.pink, .orange],
+                                                   startPoint: .leading, endPoint: .trailing),
+                                    in: Capsule())
+                        .shadow(color: .pink.opacity(0.45), radius: 14, y: 6)
+                }
+                .buttonStyle(Pressable())
+                Spacer()
+            }
+            .padding(.horizontal, 24).padding(.vertical, 16)
+        }
+        .preferredColorScheme(.dark)
     }
 }
 
