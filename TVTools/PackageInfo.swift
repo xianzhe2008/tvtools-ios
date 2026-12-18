@@ -381,7 +381,15 @@ enum PackageInfo {
         "xiaomi.tvservice": .init(name: "小米电视服务", advice: "不要动"),
     ]
 
+    private static var cache: [String: PackageMeta] = [:]
     static func meta(for package: String) -> PackageMeta {
+        // 列表滚动时每行都会查，缓存启发式结果避免重复字符串扫描
+        if let hit = cache[package] { return hit }
+        let result = computeMeta(for: package)
+        cache[package] = result
+        return result
+    }
+    private static func computeMeta(for package: String) -> PackageMeta {
         if let hit = table[package] { return hit }
         let lower = package.lowercased()
         if lower.contains("launcher") || lower.contains("tvhome") || lower.contains("homeshell") || lower.contains("home") {
