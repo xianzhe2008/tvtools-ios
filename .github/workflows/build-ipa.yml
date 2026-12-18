@@ -96,6 +96,7 @@ jobs:
           echo "=== fake adb server log ==="; cat /tmp/fake_adb.log
           CONTAINER=$(xcrun simctl get_app_container booted com.example.tvtools data)
           echo "=== app crash.log ==="; cat "$CONTAINER/Documents/crash.log"
+          grep -q "SELFTEST encode PASS" "$CONTAINER/Documents/crash.log"
           grep -q "连接成功" "$CONTAINER/Documents/crash.log"
           grep -q "设备信息加载完成" "$CONTAINER/Documents/crash.log"
           echo "SELFTEST PASS: connect + auth + device info OK in simulator"
