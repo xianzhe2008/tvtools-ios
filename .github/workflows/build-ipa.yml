@@ -61,3 +61,42 @@ jobs:
           gh release create "build-${{ github.run_number }}" TVTools-unsigned.ipa \
             --title "TV桌面工具 iOS版 最新版" \
             --notes "点 Assets 里的 TVTools-unsigned.ipa 下载，或打开 https://xianzhe2008.github.io/tv/ 直接下载。未签名 IPA，用全能签 / SideStore 签名安装，iOS 26 以上。开发者：贤哲"
+
+  simtest:
+    runs-on: macos-26-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: |
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+          sudo cp /tmp/xcodegen-dist/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          xcodegen generate
+      - name: Build for simulator
+        run: |
+          xcodebuild -project TVTools.xcodeproj -scheme TVTools -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build-sim CODE_SIGNING_ALLOWED=NO build
+      - name: Run connect self-test in simulator with fake ADB TV
+        run: |
+          set -x
+          APP_PATH=$(find build-sim -name "TVTools.app" -type d | head -n 1)
+          echo "App: $APP_PATH"; test -n "$APP_PATH"
+          UDID=$(xcrun simctl list devices available | grep -E "iPhone" | head -n 1 | grep -oE "[0-9A-F-]{36}")
+          echo "Simulator: $UDID"; test -n "$UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          python3 Tools/fake_adb.py 5555 > /tmp/fake_adb.log 2>&1 &
+          FAKE_PID=$!
+          sleep 1
+          xcrun simctl install booted "$APP_PATH"
+          xcrun simctl launch booted com.example.tvtools -tvtools-selftest -tvtools-host 127.0.0.1
+          sleep 25
+          echo "=== fake adb server log ==="; cat /tmp/fake_adb.log
+          CONTAINER=$(xcrun simctl get_app_container booted com.example.tvtools data)
+          echo "=== app crash.log ==="; cat "$CONTAINER/Documents/crash.log"
+          grep -q "连接成功" "$CONTAINER/Documents/crash.log"
+          grep -q "设备信息加载完成" "$CONTAINER/Documents/crash.log"
+          echo "SELFTEST PASS: connect + auth + device info OK in simulator"
+          kill $FAKE_PID || true
