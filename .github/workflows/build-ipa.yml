@@ -59,6 +59,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "build-${{ github.run_number }}" TVTools-unsigned.ipa \
-            --title "TVTools 未签名 IPA（第 ${{ github.run_number }} 次打包）" \
-            --notes "未签名 IPA，用 SideStore 签名安装，免费签名 7 天续签一次。" \
-            --prerelease
+            --title "TV桌面工具 iOS版 最新版" \
+            --notes "点 Assets 里的 TVTools-unsigned.ipa 下载，或打开 https://xianzhe2008.github.io/tv/ 直接下载。未签名 IPA，用全能签 / SideStore 签名安装，iOS 26 以上。开发者：贤哲"
