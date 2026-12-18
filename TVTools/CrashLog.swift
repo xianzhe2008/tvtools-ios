@@ -30,10 +30,11 @@ enum CrashLog {
         }
     }
 
+    private static let formatter = ISO8601DateFormatter()
     static func write(_ text: String) {
         lock.lock()
         defer { lock.unlock() }
-        let stamp = ISO8601DateFormatter().string(from: Date())
+        let stamp = formatter.string(from: Date())
         let line = "[\(stamp)] \(text)\n"
         if fd >= 0 {
             line.withCString { ptr in

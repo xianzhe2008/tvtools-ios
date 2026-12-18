@@ -28,6 +28,10 @@ final class TVViewModel: ObservableObject {
     @Published var exportText: String? = nil
     @Published var favorites: [String] = UserDefaults.standard.stringArray(forKey: "fav_cmds") ?? []
     let client = ADBClient()
+    /// 电视安卓 SDK 版本，命令方案按版本选（老固件没有新命令）
+    var sdkInt = 0
+    /// 识别到的品牌大类，用于兼容提示
+    @Published var brandKind = "" 
     static let cloudBase = "https://tvdesktop-tools.app.workbuddy.host/"
     static let shareCode = "AYDOJGBW5N"
 
@@ -35,11 +39,26 @@ final class TVViewModel: ObservableObject {
         if searchText.isEmpty { return packages }
         return packages.filter { $0.localizedCaseInsensitiveContains(searchText) || PackageInfo.meta(for: $0).name.contains(searchText) }
     }
+    private var pendingLog = ""
+    private var logFlushScheduled = false
     func appendLog(_ text: String) {
         CrashLog.write(text)
-        log += text.hasSuffix("\n") ? text : text + "\n"
-        // 日志封顶，防长时间运行撑爆内存；保留尾部便于截图看最近步骤
-        if log.count > 60_000 { log = String(log.suffix(40_000)) }
+        // 日志合并刷新：逐行改 @Published 会让整页反复重排版，是卡顿主因之一。
+        // 先攒进缓冲区，最多每 0.15 秒刷一次界面。
+        pendingLog += text.hasSuffix("\n") ? text : text + "\n"
+        guard !logFlushScheduled else { return }
+        logFlushScheduled = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard let self else { return }
+            self.logFlushScheduled = false
+            if !self.pendingLog.isEmpty {
+                self.log += self.pendingLog
+                self.pendingLog = ""
+                // 界面只保留尾部 1.6 万字渲染，完整日志在 crash.log 文件里
+                if self.log.count > 24_000 { self.log = String(self.log.suffix(16_000)) }
+            }
+        }
     }
 
     init() {
@@ -130,7 +149,7 @@ final class TVViewModel: ObservableObject {
                 CrashLog.write("设备信息加载完成")
             } catch {
                 isConnected = false; status = "连接失败"
-                appendLog("连接失败: \(error.localizedDescription)")
+                appendLog("连接失败: \(error.localizedDescription)\n下一步：\(failureAdvice(error))")
             }
             isBusy = false
         }
@@ -160,6 +179,11 @@ final class TVViewModel: ObservableObject {
             for (label, key) in props {
                 if let v = dict[key], !v.isEmpty { rows.append((label, v)) }
             }
+            sdkInt = Int(dict["ro.build.version.sdk"] ?? "") ?? 0
+            brandKind = Self.brandKind(brand: dict["ro.product.brand"] ?? "",
+                                       manufacturer: dict["ro.product.manufacturer"] ?? "",
+                                       model: dict["ro.product.model"] ?? "")
+            appendLog("兼容识别：\(brandKind.isEmpty ? "通用安卓电视" : brandKind) · 安卓 SDK \(sdkInt)。\(Self.brandTip(brandKind))")
         }
         if let home = try? await client.shell("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME") {
             let h = home.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -174,6 +198,54 @@ final class TVViewModel: ObservableObject {
         CrashLog.write("loadDeviceInfo 拿到 \(rows.count) 行，准备更新 UI")
         deviceInfo = rows
         CrashLog.write("loadDeviceInfo UI 更新完成")
+    }
+    /// 品牌归类：覆盖国内主流安卓电视，装机/命令策略与提示按品牌给。
+    static func brandKind(brand: String, manufacturer: String, model: String) -> String {
+        let t = (brand + " " + manufacturer + " " + model).lowercased()
+        if t.contains("xiaomi") || t.contains("redmi") || t.contains("mitv") { return "小米/Redmi" }
+        if t.contains("tcl") || t.contains("thunderbird") || t.contains("雷鸟") { return "TCL/雷鸟" }
+        if t.contains("hisense") || t.contains("vidda") || t.contains("海信") { return "海信/Vidda" }
+        if t.contains("skyworth") || t.contains("coocaa") || t.contains("创维") || t.contains("酷开") { return "创维/酷开" }
+        if t.contains("changhong") || t.contains("长虹") { return "长虹" }
+        if t.contains("huawei") || t.contains("honor") || t.contains("华为") || t.contains("荣耀") { return "华为/荣耀" }
+        if t.contains("sony") || t.contains("bravia") { return "索尼" }
+        if t.contains("samsung") { return "三星" }
+        if t.contains("philips") || t.contains("飞利浦") { return "飞利浦" }
+        if t.contains("konka") || t.contains("康佳") { return "康佳" }
+        if t.contains("sharp") || t.contains("夏普") { return "夏普" }
+        return ""
+    }
+    static func brandTip(_ kind: String) -> String {
+        switch kind {
+        case "小米/Redmi": return "装应用时电视可能弹 USB 安装确认，遥控器点继续；原厂桌面千万别删。"
+        case "TCL/雷鸟": return "这家固件常拒 sync、目录权限紧，已自动走探测目录/流式安装兜底。"
+        case "海信/Vidda": return "若安装被拦，去电视设置里开未知来源/开发者选项再试。"
+        case "创维/酷开": return "酷开系统装第三方桌面后，记得在设置里把默认桌面切过去并选始终。"
+        case "华为/荣耀": return "鸿蒙电视 ADB 入口在开发者选项，安装确认弹窗别漏点。"
+        case "索尼": return "索尼安卓电视兼容较好，开发者选项里开 USB 调试即可。"
+        case "三星": return "提醒：三星 Tizen 系统不是安卓，没有 ADB，本工具连不上属正常。"
+        default: return "通用安卓通道：sync/exec/base64/流式安装多路自动兜底。"
+        }
+    }
+    /// 失败人话翻译 + 下一步建议，日志直接给用户看懂。
+    func failureAdvice(_ error: Error) -> String {
+        let m = error.localizedDescription
+        if m.contains("Permission denied") {
+            return "电视不让写那个目录。已自动换目录/流式安装还失败的话，去电视设置开未知来源安装、开发者选项，再重试。"
+        }
+        if m.contains("拒绝 sync") || m.contains("sync 服务") {
+            return "电视拒绝了文件同步服务（部分品牌固件如此），本工具会自动改走其他通道；全失败多半是电视关了 ADB 或没点授权。"
+        }
+        if m.contains("超时") {
+            return "等电视响应超时。检查：电视开着、同一 Wi-Fi、网络调试已开、授权弹窗点了允许、路由器没开设备隔离。"
+        }
+        if m.contains("INSTALL_FAILED") || m.contains("Failure [") {
+            return "安装器拒绝了这个包。常见原因：电视存储满、已有更高版本、签名冲突（先卸载旧版）、未知来源安装没开。把日志这行发给开发者能定位。"
+        }
+        if m.contains("未连接") {
+            return "连接断了。确认电视没待机、Wi-Fi 没切换，再点连接；功能按钮也会自动重连一次。"
+        }
+        return "把这段日志截图发给开发者，并注明电视品牌型号和安卓版本。"
     }
     // 局域网扫描 5555
     func scanLAN() {
@@ -248,14 +320,15 @@ final class TVViewModel: ObservableObject {
         guard !cmd.isEmpty else { return }
         shellLogged(cmd)
     }
-    func shellLogged(_ cmd: String, label: String? = nil) {
-        isBusy = true; appendLog("$ \(cmd)")
+    func shellLogged(_ cmd: String, label: String? = nil, busy: Bool = true) {
+        if busy { isBusy = true }
+        appendLog("$ \(cmd)")
         Task {
             do {
                 let out = try await client.shell(cmd)
                 appendLog((label.map { $0 + ": " } ?? "") + (out.isEmpty ? "(无输出)" : out))
             } catch { appendLog("失败: \(error.localizedDescription)") }
-            isBusy = false
+            if busy { isBusy = false }
         }
     }
     func loadPackages() {
@@ -296,25 +369,72 @@ final class TVViewModel: ObservableObject {
     func restoreAllDesktops() {
         shellLogged("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME", label: "桌面候选")
     }
+    private var pendingKeys: [(Int, String)] = []
+    private var keyDraining = false
     func keyEvent(_ code: Int, _ name: String) {
+        // 按键先入队合并：连按方向键攒成一批，经长连接 shell 流一次发出，
+        // 不再每键新建 ADB 流等进程退出（老电视上每键慢几百毫秒）。
+        pendingKeys.append((code, name))
+        guard !keyDraining else { return }
+        keyDraining = true
         Task {
-            do {
-                _ = try await client.shell("input keyevent \(code)")
-                appendLog("遥控: \(name)")
-            } catch { appendLog("遥控 \(name) 失败: \(error.localizedDescription)") }
+            while !pendingKeys.isEmpty {
+                try? await Task.sleep(nanoseconds: 30_000_000)
+                let batch = pendingKeys
+                pendingKeys = []
+                do {
+                    try await client.sendKeys(batch.map { $0.0 })
+                    let names = batch.map { $0.1 }
+                    appendLog("遥控: " + (names.count > 4
+                        ? "\(names.prefix(4).joined(separator: " "))…共\(names.count)键"
+                        : names.joined(separator: " ")))
+                } catch { appendLog("遥控失败: \(error.localizedDescription)") }
+            }
+            keyDraining = false
         }
     }
     func takeScreenshot() {
         isBusy = true
         Task {
+            // 路径一：screencap -p 直接流式输出 PNG，不落文件，绕开 TCL 目录权限。
+            // exec 通道会把 stderr 混进来，按 PNG 头定位真正图片起点。
+            for attempt in 1...2 {
+                do {
+                    let raw = try await client.execBinary("screencap -p")
+                    if let png = Self.extractPNG(raw), let img = UIImage(data: png) {
+                        screenshot = img
+                        appendLog("截图已拉回 \(png.count / 1024)KB（直流通道）")
+                        isBusy = false
+                        return
+                    }
+                    appendLog("截图直流第\(attempt)次拿到 \(raw.count) 字节但不是有效 PNG: \(String(decoding: raw.prefix(80), as: UTF8.self))")
+                } catch {
+                    appendLog("截图直流第\(attempt)次失败: \(error.localizedDescription)")
+                }
+            }
+            // 路径二：写 /sdcard 再拉回（/data/local/tmp 在 TCL shell 下无权限）
             do {
-                _ = try await client.shell("screencap -p /data/local/tmp/tvshot.png")
-                let data = try await client.pullFile(remotePath: "/data/local/tmp/tvshot.png")
-                screenshot = UIImage(data: data)
-                appendLog("截图已拉回 \(data.count / 1024)KB")
+                let out = try await client.shell("screencap -p /sdcard/tvshot.png; ls -l /sdcard/tvshot.png")
+                appendLog("截图落盘: \(out.trimmingCharacters(in: .whitespacesAndNewlines))")
+                let data = try await client.pullFile(remotePath: "/sdcard/tvshot.png")
+                guard let png = Self.extractPNG(data), let img = UIImage(data: png) else {
+                    throw ADBError.syncFailed("拉回 \(data.count) 字节但不是有效 PNG")
+                }
+                screenshot = img
+                appendLog("截图已拉回 \(png.count / 1024)KB（/sdcard 通道）")
             } catch { appendLog("截图失败: \(error.localizedDescription)") }
             isBusy = false
         }
+    }
+    /// 从可能混有报错文本的数据里切出 PNG（校验 8 字节签名）。
+    static func extractPNG(_ data: Data) -> Data? {
+        let sig: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        let bytes = [UInt8](data)
+        guard bytes.count > sig.count else { return nil }
+        for i in 0...(bytes.count - sig.count) where Array(bytes[i..<(i + sig.count)]) == sig {
+            return Data(bytes[i...])
+        }
+        return nil
     }
     func installAPK(url: URL, setHomePackage: String? = nil) {
         isBusy = true
@@ -329,18 +449,68 @@ final class TVViewModel: ObservableObject {
                 try? FileManager.default.removeItem(at: tempURL)
                 try FileManager.default.copyItem(at: url, to: tempURL)
                 try await pushAndInstall(tempURL: tempURL, remotePath: remotePath, setHomePackage: setHomePackage)
-            } catch { appendLog("安装失败: \(error.localizedDescription)") }
+            } catch { appendLog("安装失败: \(error.localizedDescription)\n下一步：\(failureAdvice(error))") }
             isBusy = false; progress = 0
         }
     }
-    func pushAndInstall(tempURL: URL, remotePath: String, setHomePackage: String?, expectedPackage: String? = nil) async throws {
-        try await client.pushFile(localURL: tempURL, remotePath: remotePath) { [weak self] f in
-            Task { @MainActor in self?.progress = f }
+    private var lastProgressShown: Double = -1
+    func updateProgress(_ f: Double) {
+        // 推送每 16KB 回调一次，逐次刷界面会卡；变化超过 2% 或到头才刷
+        if f >= 1 || abs(f - lastProgressShown) >= 0.02 {
+            lastProgressShown = f
+            progress = f
         }
-        appendLog("推送完成，安装中…电视弹确认框就用遥控器点继续")
-        _ = try? await client.shell("settings put global verifier_verify_adb_installs 0")
-        let out = try await client.shell("pm install -r \(remotePath)")
+    }
+    private var writableDir: String?
+    /// TCL shell 对 /data/local/tmp 无写权限（Permission denied 实测），
+    /// 先逐个探测可写目录，探到哪个用哪个；全不可写则走流式安装不落文件。
+    func probeWritableDir() async -> String? {
+        if let writableDir { return writableDir }
+        let candidates = ["/sdcard/Download", "/storage/emulated/0/Download", "/sdcard",
+                          "/storage/emulated/0", "/mnt/sdcard/Download", "/data/media/0/Download",
+                          "/data/local/tmp"]
+        let script = candidates.map {
+            "touch \($0)/.tvtools_probe 2>/dev/null && echo OK:\($0) && rm -f \($0)/.tvtools_probe"
+        }.joined(separator: "; ")
+        let out = (try? await client.shell(script)) ?? ""
+        for line in out.split(separator: "\n") where line.hasPrefix("OK:") {
+            let dir = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            writableDir = dir
+            appendLog("电视可写目录: \(dir)")
+            return dir
+        }
+        appendLog("电视上没探到可写目录（探测输出: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))），改走流式安装")
+        return nil
+    }
+    func pushAndInstall(tempURL: URL, remotePath: String, setHomePackage: String?, expectedPackage: String? = nil) async throws {
+        _ = try? await client.shell("settings put global verifier_verify_adb_installs 0; settings put global package_verifier_enable 0")
+        var out = ""
+        if let dir = await probeWritableDir() {
+            let target = "\(dir)/\(tempURL.lastPathComponent)"
+            do {
+                try await client.pushFile(localURL: tempURL, remotePath: target) { [weak self] f in
+                    Task { @MainActor in self?.updateProgress(f) }
+                }
+                appendLog("推送完成，安装中…电视弹确认框就用遥控器点继续")
+                out = try await client.shell("pm install -r -t \(shellQuote(target))")
+                if !out.contains("Success") {
+                    appendLog("落盘安装未成功（\(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))），改走流式安装")
+                }
+            } catch {
+                appendLog("推送到 \(target) 失败（\(error.localizedDescription)），改走流式安装")
+            }
+        }
+        if !out.contains("Success") {
+            progress = 0
+            out = try await client.streamInstall(localURL: tempURL) { [weak self] f in
+                Task { @MainActor in self?.updateProgress(f) }
+            }
+            appendLog("流式安装输出: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
+        }
         appendLog("安装结果: \(out.isEmpty ? "(无输出)" : out)")
+        guard out.contains("Success") else {
+            throw ADBError.syncFailed("所有安装通道都试过了，安装器最后回复: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
+        }
         if out.contains("Success"), let pkg = expectedPackage ?? setHomePackage {
             let path = try await client.shell("pm path \(pkg)")
             appendLog(path.contains("package:")
@@ -404,7 +574,7 @@ final class TVViewModel: ObservableObject {
                 try await pushAndInstall(tempURL: tempURL, remotePath: "/data/local/tmp/\(app.package).apk",
                                          setHomePackage: setHome ? app.package : nil,
                                          expectedPackage: app.package)
-            } catch { appendLog("云端安装失败: \(error.localizedDescription)") }
+            } catch { appendLog("云端安装失败: \(error.localizedDescription)\n下一步：\(failureAdvice(error))") }
             isBusy = false; progress = 0
         }
     }
@@ -431,11 +601,34 @@ final class TVViewModel: ObservableObject {
         shellLogged("am start -a android.intent.action.VIEW -d \(shellQuote(u))", label: "已在电视打开链接")
     }
     func setBrightness() {
-        shellLogged("settings put system screen_brightness_mode 0; settings put system screen_brightness \(Int(brightness))",
-                    label: "亮度 \(Int(brightness))/255（部分电视背光不听系统亮度）")
+        let v = Int(brightness)
+        // 写完立刻回读验证，日志里能看出电视到底听不听系统亮度
+        shellLogged("settings put system screen_brightness_mode 0; settings put system screen_brightness \(v); echo 回读模式=$(settings get system screen_brightness_mode) 回读亮度=$(settings get system screen_brightness)",
+                    label: "亮度设 \(v)/255（回读一致才算生效；部分电视背光不听系统亮度）", busy: false)
     }
     func setVolume() {
-        shellLogged("cmd media_session volume --stream 3 --set \(Int(volume))", label: "音量 \(Int(volume))")
+        let v = Int(volume)
+        // cmd media_session 是新系统命令，安卓9 报 No shell command implementation。
+        // 改用 media volume（安卓9 自带），失败再 service call audio 兜底，最后回读。
+        Task {
+            // 新系统（SDK31+）优先 cmd media_session，老固件用 media volume
+            if sdkInt >= 31 {
+                let out = (try? await client.shell("cmd media_session volume --stream 3 --set \(v)")) ?? ""
+                if !out.contains("No shell") && !out.lowercased().contains("error") {
+                    appendLog("音量 \(v) 已设（media_session）")
+                    return
+                }
+            }
+            let out = (try? await client.shell("media volume --stream 3 --set \(v) --show")) ?? ""
+            let failed = out.isEmpty || out.lowercased().contains("error")
+                || out.contains("No shell") || out.contains("not found")
+            if failed {
+                let svc = (try? await client.shell("service call audio 3 i32 3 i32 \(v) i32 1")) ?? ""
+                appendLog("音量 \(v)：media volume 不可用（\(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))），已走 service call audio: \(svc.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))")
+            } else {
+                appendLog("音量 \(v): \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))")
+            }
+        }
     }
     func sleepTimer(minutes: Int) {
         shellLogged("nohup sh -c 'sleep \(minutes * 60); input keyevent 223' >/dev/null 2>&1 & echo ok",
@@ -558,13 +751,14 @@ enum DS {
 }
 
 struct AuroraBackground: View {
-    @State private var drift = false
+    // 静态极光：旧版 MeshGradient 9 秒循环漂移让 GPU 一直满载重绘，是卡顿源之一
     var body: some View {
         ZStack {
             DS.ink
+            if #available(iOS 18.0, *) {
             MeshGradient(width: 3, height: 3, points: [
                 [0, 0], [0.5, 0], [1, 0],
-                [0, 0.5], [drift ? 0.62 : 0.38, 0.45], [1, 0.5],
+                [0, 0.5], [0.5, 0.45], [1, 0.5],
                 [0, 1], [0.5, 1], [1, 1]
             ], colors: [
                 Color(red: 0.05, green: 0.10, blue: 0.35), Color(red: 0.16, green: 0.05, blue: 0.38), Color(red: 0.02, green: 0.16, blue: 0.30),
@@ -572,34 +766,37 @@ struct AuroraBackground: View {
                 Color(red: 0.02, green: 0.03, blue: 0.10), Color(red: 0.04, green: 0.10, blue: 0.22), Color(red: 0.02, green: 0.02, blue: 0.06)
             ])
             .opacity(0.85)
+            } else {
+                LinearGradient(colors: [Color(red: 0.08, green: 0.10, blue: 0.32),
+                                        Color(red: 0.16, green: 0.06, blue: 0.30),
+                                        Color(red: 0.02, green: 0.12, blue: 0.24)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
             RadialGradient(colors: [.cyan.opacity(0.20), .clear], center: .topTrailing, startRadius: 0, endRadius: 420)
             RadialGradient(colors: [.purple.opacity(0.18), .clear], center: .bottomLeading, startRadius: 0, endRadius: 460)
         }
         .ignoresSafeArea()
-        .onAppear { withAnimation(.easeInOut(duration: 9).repeatForever(autoreverses: true)) { drift = true } }
     }
 }
 
 struct GlassPanel: ViewModifier {
     var radius: CGFloat = DS.cardRadius
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .stroke(LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.05)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8))
-                .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
-        } else {
-            content
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).stroke(.white.opacity(0.18), lineWidth: 0.8))
-                .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
-        }
+        // 性能：每张卡都挂实时 glassEffect + 大阴影，滚动时 GPU 扛不住（实机变卡）。
+        // 卡片改轻量半透明填充+渐变描边，观感接近；真液态玻璃只保留底部标签栏一处。
+        content
+            .background(
+                LinearGradient(colors: [.white.opacity(0.10), .white.opacity(0.05)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .stroke(LinearGradient(colors: [.white.opacity(0.32), .white.opacity(0.06)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8))
     }
 }
 extension View { func glassPanel(_ r: CGFloat = DS.cardRadius) -> some View { modifier(GlassPanel(radius: r)) } }
 
-/// 遥控按键液态玻璃按压：玻璃高亮、液态扩散环、缩放回弹、轻震，松手恢复。
+/// 全 App 按钮按压反馈：玻璃高亮、缩放回弹、轻震，松手恢复。
+/// 注意不要加扩散圆圈——旧版圆圈逻辑反了，未按时常驻在每个按钮上。
 struct LiquidPress: ButtonStyle {
     var cornerRadius: CGFloat = 19
     func makeBody(configuration: Configuration) -> some View {
@@ -612,13 +809,6 @@ struct LiquidPress: ButtonStyle {
                                startPoint: .topLeading, endPoint: .bottomTrailing),
                 in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
-                Circle()
-                    .stroke(.white.opacity(pressed ? 0.0 : 0.45), lineWidth: 1.5)
-                    .scaleEffect(pressed ? 1.9 : 0.55)
-                    .opacity(pressed ? 0 : 1)
-                    .animation(.easeOut(duration: 0.45), value: pressed)
-                    .allowsHitTesting(false))
-            .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .stroke(LinearGradient(colors: [.white.opacity(pressed ? 0.85 : 0.18),
                                                     .white.opacity(pressed ? 0.25 : 0.04)],
@@ -627,7 +817,6 @@ struct LiquidPress: ButtonStyle {
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .scaleEffect(pressed ? 0.92 : 1)
             .brightness(pressed ? 0.14 : 0)
-            .shadow(color: .cyan.opacity(pressed ? 0.45 : 0), radius: pressed ? 16 : 0, y: 4)
             .animation(.spring(response: 0.32, dampingFraction: 0.52), value: pressed)
             .onChange(of: pressed) { _, now in
                 if now { UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6) }
@@ -888,6 +1077,14 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .buttonStyle(LiquidPress())
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") { Self.dismissKeyboard() }
+                    .font(.system(size: 16, weight: .semibold))
+            }
+        }
         .fullScreenCover(isPresented: $showingAppreciation) { AppreciationView() }
         .sensoryFeedback(.selection, trigger: tab)
         .fileImporter(isPresented: $showingFilePicker, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
@@ -927,13 +1124,16 @@ struct ContentView: View {
         }
     }
 
+    static func dismissKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                        to: nil, from: nil, for: nil)
+    }
+
     func page<Content: View>(_ index: Int, @ViewBuilder content: () -> Content) -> some View {
-        content()
-            .opacity(tab == index ? 1 : 0)
-            .scaleEffect(tab == index ? 1 : 0.985)
-            .offset(y: tab == index ? 0 : 10)
-            .allowsHitTesting(tab == index)
-            .animation(.spring(response: 0.42, dampingFraction: 0.85), value: tab)
+        // 只渲染当前页：旧版五页全保活叠在一起，每页的玻璃/日志/列表都在参与布局绘制
+        Group {
+            if tab == index { content() }
+        }
     }
 
     var brandLine: String {
@@ -982,7 +1182,7 @@ struct ContentView: View {
                         if vm.isConnected {
                             PrimaryButton(title: "断开连接", symbol: "xmark.circle.fill", colors: [.red, .orange]) { vm.disconnect() }
                         } else {
-                            PrimaryButton(title: "连接电视", symbol: "bolt.fill", disabled: vm.isBusy) { vm.connect() }
+                            PrimaryButton(title: "连接电视", symbol: "bolt.fill", disabled: vm.isBusy) { Self.dismissKeyboard(); vm.connect() }
                         }
                         GhostButton(title: vm.scanning ? "扫描中…" : "扫描找电视", symbol: "radar", disabled: vm.scanning) { vm.scanLAN() }
                     }
@@ -1031,8 +1231,13 @@ struct ContentView: View {
                     SectionHeader(title: "分品牌开 ADB", subtitle: "电视上先打开网络调试")
                     brandRow("小米 / Redmi", "设置→关于→连按产品型号进开发者模式→账号与安全→开 ADB 调试和安装未知应用", [.orange, .red])
                     brandRow("TCL / 雷鸟", "设置→关于→本机信息→遥控上下左右→更多里开 ADB", [.red, .pink])
-                    brandRow("海信 / Vidda", "工厂菜单路径复杂且有风险，只改指定项", [.teal, .blue])
-                    brandRow("其他电视", "设置→关于→连按内部版本号 7 次→开发者选项→USB/无线调试", [.indigo, .purple])
+                    brandRow("海信 / Vidda", "设置→关于→连按版本号开开发者模式→开 ADB；工厂菜单只改指定项", [.teal, .blue])
+                    brandRow("创维 / 酷开", "设置→关于→连按版本号→开发者选项→开 ADB 调试", [.green, .teal])
+                    brandRow("长虹", "设置→关于→连按版本号→开发者选项→开网络调试", [.orange, .yellow])
+                    brandRow("华为 / 荣耀", "设置→关于→连按版本号→开发者选项→开 USB/网络调试", [.red, .orange])
+                    brandRow("索尼 Bravia", "设置→设备偏好→关于→连按版本号→开发者选项→开 USB 调试", [.gray, .blue])
+                    brandRow("三星 / LG", "Tizen/webOS 不是安卓系统，没有 ADB，本工具连不了", [.gray, .indigo])
+                    brandRow("其他安卓电视", "设置→关于→连按内部版本号 7 次→开发者选项→USB/无线调试", [.indigo, .purple])
                 }
                 logCard
             }
@@ -1058,8 +1263,8 @@ struct ContentView: View {
                                               Color(red: 0.35, green: 0.12, blue: 0.60),
                                               Color(red: 0.05, green: 0.45, blue: 0.55)],
                                      startPoint: .topLeading, endPoint: .bottomTrailing))
-            Circle().fill(.white.opacity(0.14)).frame(width: 230, height: 230).offset(x: 130, y: -90).blur(radius: 30)
-            Circle().fill(.cyan.opacity(0.25)).frame(width: 180, height: 180).offset(x: -120, y: 90).blur(radius: 36)
+            Circle().fill(.white.opacity(0.14)).frame(width: 230, height: 230).offset(x: 130, y: -90)
+            Circle().fill(.cyan.opacity(0.25)).frame(width: 180, height: 180).offset(x: -120, y: 90)
             VStack(spacing: 10) {
                 Image(systemName: vm.isConnected ? "tv.fill" : "tv.slash")
                     .font(.system(size: 54, weight: .light))
@@ -1221,8 +1426,8 @@ struct ContentView: View {
                                     Color(red: 0.85, green: 0.25, blue: 0.45),
                                     Color(red: 0.25, green: 0.15, blue: 0.55)],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
-            Circle().fill(.yellow.opacity(0.55)).frame(width: 150, height: 150).offset(x: 120, y: -70).blur(radius: 26)
-            Circle().fill(.white.opacity(0.18)).frame(width: 260, height: 260).offset(x: -90, y: 110).blur(radius: 40)
+            Circle().fill(.yellow.opacity(0.55)).frame(width: 150, height: 150).offset(x: 120, y: -70)
+            Circle().fill(.white.opacity(0.18)).frame(width: 260, height: 260).offset(x: -90, y: 110)
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "star.fill").font(.caption)
@@ -1347,12 +1552,12 @@ struct ContentView: View {
                     SectionHeader(title: "文字 / 链接推送", subtitle: "手机打字，电视上屏")
                     GlassField(placeholder: "要发到电视的文字（搜索框先点出键盘）", text: $vm.pushText, symbol: "keyboard")
                     PrimaryButton(title: "发送文字到电视", symbol: "paperplane.fill", colors: [.teal, .green],
-                                  disabled: !vm.isConnected || vm.pushText.isEmpty) { vm.sendTextToTV() }
+                                  disabled: !vm.isConnected || vm.pushText.isEmpty) { Self.dismissKeyboard(); vm.sendTextToTV() }
                     Text("英文直达；中文需电视装有 ADBKeyboard 输入法，否则可能不上字。")
                         .font(.caption).foregroundStyle(.white.opacity(0.5))
                     GlassField(placeholder: "链接，如 bilibili.com", text: $vm.pushLink, symbol: "link")
                     GhostButton(title: "在电视打开链接", symbol: "safari.fill",
-                                disabled: !vm.isConnected || vm.pushLink.isEmpty) { vm.openLinkOnTV() }
+                                disabled: !vm.isConnected || vm.pushLink.isEmpty) { Self.dismissKeyboard(); vm.openLinkOnTV() }
                 }
                 panel {
                     SectionHeader(title: "电视控制", subtitle: "息屏 · 亮度 · 音量 · 信号源 · 定时")
@@ -1416,8 +1621,8 @@ struct ContentView: View {
             Image(systemName: symbol)
                 .font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
                 .frame(width: 62, height: 62)
-                .background(.white.opacity(0.07), in: Circle())
-                .glassEffect(.regular.interactive(), in: Circle())
+                .background(.white.opacity(0.09), in: Circle())
+                .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 0.8))
         }
         .buttonStyle(LiquidPress(cornerRadius: 31)).disabled(!vm.isConnected).opacity(vm.isConnected ? 1 : 0.45)
     }
@@ -1445,7 +1650,7 @@ struct ContentView: View {
                     GlassField(placeholder: "如 getprop ro.product.model", text: $vm.command, symbol: "terminal.fill")
                     HStack(spacing: 10) {
                         PrimaryButton(title: "执行命令", symbol: "play.fill", colors: [.indigo, .blue],
-                                      disabled: !vm.isConnected || vm.isBusy) { vm.runCommand() }
+                                      disabled: !vm.isConnected || vm.isBusy) { Self.dismissKeyboard(); vm.runCommand() }
                         GhostButton(title: "收藏", symbol: "star.fill",
                                     disabled: vm.command.trimmingCharacters(in: .whitespaces).isEmpty) { vm.addFavorite() }
                     }
@@ -1554,7 +1759,7 @@ struct ContentView: View {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 3.3.4 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 3.3.5 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }
@@ -1594,15 +1799,12 @@ struct ContentView: View {
                     Text(vm.log.isEmpty ? "（暂无）" : vm.log)
                         .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.75))
-                        .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .id("logBottom")
                 }
                 .frame(maxHeight: 220)
                 .onChange(of: vm.log) { _, _ in
-                    withAnimation(.easeOut(duration: 0.25)) {
-                        proxy.scrollTo("logBottom", anchor: .bottom)
-                    }
+                    proxy.scrollTo("logBottom", anchor: .bottom)
                 }
                 .onAppear { proxy.scrollTo("logBottom", anchor: .bottom) }
             }

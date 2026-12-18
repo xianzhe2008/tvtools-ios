@@ -2,13 +2,13 @@ name: TVTools
 options:
   bundleIdPrefix: com.example
   deploymentTarget:
-    iOS: "26.0"
+    iOS: "17.0"
   createIntermediateGroups: true
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "3.3.4"
-    CURRENT_PROJECT_VERSION: "10"
+    MARKETING_VERSION: "3.3.5"
+    CURRENT_PROJECT_VERSION: "11"
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
 targets:
