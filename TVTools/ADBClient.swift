@@ -242,6 +242,62 @@ final class ADBClient {
         }
     }
 
+    /// 用 ADB sync RECV 把电视文件拉回为 Data（截图等）。
+    func pullFile(remotePath: String) async throws -> Data {
+        guard isConnected else { throw ADBError.notConnected }
+        let localID = nextLocalID
+        nextLocalID += 1
+        var openPayload = Data("sync:".utf8)
+        openPayload.append(0)
+        try await sendMessage(command: ADBCommand.open, arg0: localID, arg1: 0, payload: openPayload)
+        var remoteID: UInt32 = 0
+        while true {
+            let msg = try await readMessage()
+            if msg.command == ADBCommand.okay { remoteID = msg.arg0; break }
+            if msg.command == ADBCommand.clse { throw ADBError.syncFailed("电视拒绝 sync 服务") }
+        }
+        var packet = Data("RECV".utf8)
+        var len = UInt32(remotePath.utf8.count).littleEndian
+        withUnsafeBytes(of: &len) { packet.append(contentsOf: $0) }
+        packet.append(Data(remotePath.utf8))
+        try await sendMessage(command: ADBCommand.wrte, arg0: localID, arg1: remoteID, payload: packet)
+        var stream = Data()
+        var result = Data()
+        while true {
+            let msg = try await readMessage()
+            switch msg.command {
+            case ADBCommand.okay:
+                continue
+            case ADBCommand.wrte:
+                try? await sendMessage(command: ADBCommand.okay, arg0: localID, arg1: msg.arg0, payload: Data())
+                stream.append(msg.payload)
+                // 解析 sync 帧
+                while stream.count >= 8 {
+                    let id = String(data: stream.subdata(in: 0..<4), encoding: .utf8) ?? ""
+                    var n: UInt32 = 0
+                    for (i, b) in stream.subdata(in: 4..<8).enumerated() { n |= UInt32(b) << UInt32(i * 8) }
+                    if id == "DONE" {
+                        try? await sendMessage(command: ADBCommand.clse, arg0: localID, arg1: remoteID, payload: Data())
+                        return result
+                    }
+                    if id == "FAIL" {
+                        let end = min(8 + Int(n), stream.count)
+                        let reason = end > 8 ? (String(data: stream.subdata(in: 8..<end), encoding: .utf8) ?? "FAIL") : "FAIL"
+                        throw ADBError.syncFailed(reason)
+                    }
+                    guard stream.count >= 8 + Int(n) else { break }
+                    if id == "DATA" { result.append(stream.subdata(in: 8..<(8 + Int(n)))) }
+                    stream.removeSubrange(0..<(8 + Int(n)))
+                }
+            case ADBCommand.clse:
+                if !result.isEmpty { return result }
+                throw ADBError.syncFailed("拉取中途连接被关闭")
+            default:
+                throw ADBError.protocolError("sync RECV 阶段收到意外命令")
+            }
+        }
+    }
+
     private func handleSyncResponse(_ msg: ADBMessage, localID: UInt32) async throws {
         try? await sendMessage(command: ADBCommand.okay, arg0: localID, arg1: msg.arg0, payload: Data())
         try? await sendMessage(command: ADBCommand.clse, arg0: localID, arg1: msg.arg0, payload: Data())
