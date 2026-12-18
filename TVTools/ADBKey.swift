@@ -14,15 +14,25 @@ enum ADBKeyError: Error, LocalizedError {
     }
 }
 
-/// ADB RSA 密钥：2048 位，私钥存 Keychain（通用密码项），公钥按 Android RSAPublicKey 结构编码。
+/// ADB RSA 密钥：2048 位，私钥存 Documents 文件（不用 Keychain：
+/// 全能签等企业证书重签后 Keychain 权限组与原包不一致，访问可能出问题；
+/// 文件存储在任何签名下都稳定）。公钥按 Android RSAPublicKey 结构编码。
 final class ADBKey {
     private let privateKey: SecKey
-    private let keychainAccount = "adb-rsa-private-key"
+
+    private static var keyFileURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return docs.appendingPathComponent("adb-rsa-private-key.bin")
+    }
 
     init() throws {
-        if let existing = ADBKey.loadFromKeychain(account: keychainAccount) {
+        CrashLog.write("ADBKey: 开始准备密钥")
+        if let existing = ADBKey.loadFromFile() {
+            CrashLog.write("ADBKey: 已从文件加载已有密钥")
             privateKey = existing
         } else {
+            CrashLog.write("ADBKey: 无已有密钥，生成新 RSA 2048…")
             let attrs: [String: Any] = [
                 kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
                 kSecAttrKeySizeInBits as String: 2048,
@@ -35,12 +45,15 @@ final class ADBKey {
                 throw ADBKeyError.generateFailed(error?.takeRetainedValue().localizedDescription ?? "unknown")
             }
             privateKey = key
-            ADBKey.saveToKeychain(key: key, account: keychainAccount)
+            CrashLog.write("ADBKey: 新密钥生成完成，保存到文件")
+            ADBKey.saveToFile(key: key)
+            CrashLog.write("ADBKey: 密钥已保存")
         }
     }
 
     /// 对 AUTH token（20 字节 SHA1 摘要）做 PKCS#1 v1.5 SHA1 签名。
     func sign(token: Data) throws -> Data {
+        CrashLog.write("ADBKey: 开始签名 AUTH token（\(token.count)字节）")
         guard token.count == 20 else {
             throw ADBKeyError.signFailed("token 长度异常（\(token.count)字节，应为20）")
         }
@@ -58,6 +71,7 @@ final class ADBKey {
 
     /// Android ADB 公钥格式：base64(RSAPublicKey 结构) + " 名称\0"
     func androidPublicKeyPayload(name: String = "tvtools@iphone") throws -> Data {
+        CrashLog.write("ADBKey: 开始编码 Android 公钥")
         guard let publicKey = SecKeyCopyPublicKey(privateKey),
               let derCF = SecKeyCopyExternalRepresentation(publicKey, nil) else {
             throw ADBKeyError.parseFailed
@@ -197,36 +211,33 @@ final class ADBKey {
         return result
     }
 
-    // MARK: - Keychain 存取私钥（外部表示形式）
+    // MARK: - 文件存取私钥（外部表示形式）
 
-    private static func saveToKeychain(key: SecKey, account: String) {
-        guard let dataCF = SecKeyCopyExternalRepresentation(key, nil) else { return }
+    private static func saveToFile(key: SecKey) {
+        guard let dataCF = SecKeyCopyExternalRepresentation(key, nil) else {
+            CrashLog.write("ADBKey: 导出私钥失败，本次用临时密钥（下次连接电视会再弹授权）")
+            return
+        }
         let data = dataCF as Data
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
-        SecItemDelete(query as CFDictionary)
-        SecItemAdd(query as CFDictionary, nil)
+        do {
+            try data.write(to: keyFileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            CrashLog.write("ADBKey: 保存密钥文件失败 \(error.localizedDescription)，本次用临时密钥")
+        }
     }
 
-    private static func loadFromKeychain(account: String) -> SecKey? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
+    private static func loadFromFile() -> SecKey? {
+        guard let data = try? Data(contentsOf: keyFileURL), !data.isEmpty else { return nil }
         let attrs: [String: Any] = [
             kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
             kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
             kSecAttrKeySizeInBits as String: 2048
         ]
-        return SecKeyCreateWithData(data as CFData, attrs as CFDictionary, nil)
+        var error: Unmanaged<CFError>?
+        let key = SecKeyCreateWithData(data as CFData, attrs as CFDictionary, &error)
+        if key == nil {
+            CrashLog.write("ADBKey: 密钥文件解析失败，将重新生成")
+        }
+        return key
     }
 }
