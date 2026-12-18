@@ -108,17 +108,16 @@ final class ADBKey {
             guard try readByte() == 0x02 else { throw ADBKeyError.parseFailed }
             let length = try readLength()
             guard length >= 0, length <= der.count, offset <= der.count - length else { throw ADBKeyError.parseFailed }
-            let value = der.subdata(in: offset..<(offset + length))
+            let value = Data(der.subdata(in: offset..<(offset + length)))
             offset += length
             return value
         }
         guard try readByte() == 0x30 else { throw ADBKeyError.parseFailed }
         _ = try readLength()
-        var modulus = try readInteger()
-        // 去掉符号位前导 0x00
-        while modulus.count > 1, modulus.first == 0 {
-            modulus.removeFirst()
-        }
+        let rawModulus = try readInteger()
+        // 去掉符号位前导 0x00。注意：Data.removeFirst() 只推进 startIndex
+        // 不重排下标，之后 modulus[0] 会越界崩溃（实机闪退根因），必须重基。
+        let modulus = Data(rawModulus.drop(while: { $0 == 0 }))
         let exponentData = try readInteger()
         guard !exponentData.isEmpty, exponentData.count <= 4 else { throw ADBKeyError.parseFailed }
         var exponent: UInt32 = 0
@@ -132,7 +131,10 @@ final class ADBKey {
     // MARK: - Android RSAPublicKey 结构编码
     // struct { uint32 len; uint32 n0inv; uint32 n[64]; uint32 rr[64]; int32 exponent; } 小端
 
-    static func encodeAndroidRSAPublicKey(modulus: Data, exponent: UInt32) throws -> Data {
+    static func encodeAndroidRSAPublicKey(modulus input: Data, exponent: UInt32) throws -> Data {
+        // 入参可能是 Data 切片（startIndex 非 0），先重基为零基字节数组再下标访问
+        let modulus = [UInt8](input)
+        guard modulus.count == 256 else { throw ADBKeyError.parseFailed }
         let wordCount = 64
         // 大端 modulus -> 小端 UInt32 数组（n[0] 为最低位）
         var n = [UInt32](repeating: 0, count: wordCount)
