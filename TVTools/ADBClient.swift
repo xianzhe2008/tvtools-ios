@@ -767,9 +767,13 @@ final class ADBClient {
 
     // MARK: - 流式安装（不落文件）
 
-    /// pm install -S 流式安装：APK 字节直接喂给安装器，电视上不落文件，
-    /// 绕开所有目录写权限（TCL /data/local/tmp Permission denied 的最终兜底）。
-    /// 先试 pm，失败再试 cmd package。返回安装器输出文本。
+    /// 流式安装（不落文件）：APK 字节直接喂给安装器，绕开目录权限与
+    /// sdcardfs 的 avc denied（TCL 实测落盘装被 SELinux 拒读）。
+    /// 关键：必须用 shell: 前缀。exec: 通道客户端发 CLSE 表示 EOF 时
+    /// adbd 直接杀进程，安装器来不及回话（实机两路均无输出）；
+    /// shell: 通道 CLSE 只关 stdin，stdout 还能把 Success 送回来。
+    /// 原安卓工具同款：shell:pm install-write -S <size> <session> -。
+    /// 顺序：shell pm -S -> shell cmd package -S -> 会话式 create/write/commit。
     func streamInstall(localURL: URL, progress: @escaping (Double) -> Void) async throws -> String {
         await opMutex.acquire()
         defer { opMutex.release() }
@@ -778,10 +782,10 @@ final class ADBClient {
         var lastOutput = ""
         for installer in ["pm install -r -t -S \(data.count)",
                           "cmd package install -r -t -S \(data.count)"] {
-            log("流式安装试: \(installer)（不落文件）")
+            log("流式安装试: shell:\(installer)（不落文件）")
             progress(0)
             do {
-                let out = try await streamWriteCollect(service: "exec:\(installer)",
+                let out = try await streamWriteCollect(service: "shell:\(installer)",
                                                        data: data, progress: progress)
                 lastOutput = out
                 log("流式安装输出: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
@@ -792,7 +796,44 @@ final class ADBClient {
                 if !isConnected { try await ensureConnected() }
             }
         }
+        // 会话式安装：install-create -> install-write -（stdin 喂字节）-> install-commit
+        log("流式安装改走会话式: install-create/write/commit")
+        progress(0)
+        do {
+            let out = try await sessionInstall(data: data, progress: progress)
+            lastOutput = out
+            log("会话式安装输出: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
+            if out.contains("Success") { return out }
+        } catch {
+            lastOutput = error.localizedDescription
+            log("会话式安装失败: \(error.localizedDescription)")
+            if !isConnected { try? await ensureConnected() }
+        }
         return lastOutput
+    }
+
+    private func sessionInstall(data: Data, progress: @escaping (Double) -> Void) async throws -> String {
+        let createOut = try await shellRaw("pm install-create -r -t -S \(data.count)")
+        log("install-create 回复: \(createOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
+        // 回复形如 Success: created install session [123456]
+        guard let open = createOut.lastIndex(of: "["),
+              let close = createOut.lastIndex(of: "]"), open < close,
+              let session = Int(createOut[createOut.index(after: open)..<close]) else {
+            throw ADBError.syncFailed("install-create 没拿到会话号: \(createOut.prefix(100))")
+        }
+        do {
+            let writeOut = try await streamWriteCollect(
+                service: "shell:pm install-write -S \(data.count) \(session) -",
+                data: data, progress: progress)
+            log("install-write 回复: \(writeOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
+            guard writeOut.contains("Success") else {
+                throw ADBError.syncFailed("install-write 未成功: \(writeOut.prefix(100))")
+            }
+        } catch {
+            _ = try? await shellRaw("pm install-abandon \(session)")
+            throw error
+        }
+        return try await shellRaw("pm install-commit \(session)")
     }
 
     /// 打开 exec 流，把 data 分片喂进去（等 OKAY 流控），关流 EOF 后收集输出到 CLSE。
@@ -829,6 +870,7 @@ final class ADBClient {
                 }
             }
         }
+        log("流式喂入完成: 已发 \(offset)/\(data.count) 字节\(earlyClose ? "（电视提前关流）" : "")")
         if !earlyClose {
             try await sendMessage(command: ADBCommand.clse, arg0: localID, arg1: remoteID, payload: Data())
             var closed = false
