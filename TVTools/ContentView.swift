@@ -36,19 +36,40 @@ final class TVViewModel: ObservableObject {
         return packages.filter { $0.localizedCaseInsensitiveContains(searchText) || PackageInfo.meta(for: $0).name.contains(searchText) }
     }
     func appendLog(_ text: String) {
+        CrashLog.write(text)
         log += text.hasSuffix("\n") ? text : text + "\n"
         // 日志封顶，防长时间运行撑爆内存；保留尾部便于截图看最近步骤
         if log.count > 60_000 { log = String(log.suffix(40_000)) }
     }
 
     init() {
-        // ADB 连接每一步进 App 内日志区，闪退/卡住都能截图定位
+        // 上次运行日志（含闪退前最后一步）先显示出来，再记本次
+        if !CrashLog.previousLog.isEmpty {
+            log = "——上次运行日志（闪退就看最后几行）——\n"
+                + String(CrashLog.previousLog.suffix(6000))
+                + "\n——本次运行——\n"
+        }
+        // ADB 连接每一步进 App 内日志区并同步落盘，闪退/卡住都能定位
         client.setLogHandler { [weak self] line in
             Task { @MainActor in self?.appendLog(line) }
+        }
+        CrashLog.write("TVViewModel init 完成")
+        // CI 模拟器自测钩子：-tvtools-selftest [-tvtools-host 127.0.0.1]
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("-tvtools-selftest") {
+            var host = "127.0.0.1"
+            if let i = args.firstIndex(of: "-tvtools-host"), i + 1 < args.count { host = args[i + 1] }
+            CrashLog.write("SELFTEST: 1.5秒后自动连接 \(host)")
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                self?.ipAddress = host
+                self?.connect()
+            }
         }
     }
 
     func connect(to hostInput: String? = nil) {
+        CrashLog.write("点连接按钮 hostInput=\(hostInput ?? "(手动IP)") ip框=\(ipAddress) isBusy=\(isBusy)")
         guard !isBusy else { appendLog("正在连接中，别重复点，等日志出结果"); return }
         let host = (hostInput ?? ipAddress).trimmingCharacters(in: .whitespaces)
         guard !host.isEmpty else { appendLog("先填电视 IP，或点扫描找电视"); return }
@@ -57,13 +78,19 @@ final class TVViewModel: ObservableObject {
         appendLog("点连接 \(host):5555，开始…")
         isBusy = true
         status = "连接中…电视弹授权框就用遥控器点允许"
+        CrashLog.write("状态已更新 isBusy=true status=连接中，启动连接 Task")
         Task {
+            CrashLog.write("连接 Task 已启动")
             do {
                 try await client.connect(host: host)
+                CrashLog.write("client.connect 返回成功，准备更新 UI 已连接状态")
                 isConnected = true
                 status = "已连接 \(host):5555"
                 appendLog("连接成功 \(client.deviceBanner)")
+                CrashLog.write("UI 已更新为已连接，0.5秒后拉取设备信息")
+                try? await Task.sleep(nanoseconds: 500_000_000)
                 await loadDeviceInfo()
+                CrashLog.write("设备信息加载完成")
             } catch {
                 isConnected = false; status = "连接失败"
                 appendLog("连接失败: \(error.localizedDescription)")
@@ -76,6 +103,7 @@ final class TVViewModel: ObservableObject {
         appendLog("已断开。用完记得在电视上关网络调试。")
     }
     func loadDeviceInfo() async {
+        CrashLog.write("loadDeviceInfo 开始")
         let props = [("品牌","ro.product.brand"),("型号","ro.product.model"),("设备","ro.product.device"),
                      ("Android","ro.build.version.release"),("SDK","ro.build.version.sdk"),
                      ("固件","ro.build.display.id"),("CPU","ro.product.cpu.abi")]
@@ -92,7 +120,9 @@ final class TVViewModel: ObservableObject {
         if let df = try? await client.shell("df -h /data | tail -1") {
             rows.append(("存储", df.trimmingCharacters(in: .whitespacesAndNewlines)))
         }
+        CrashLog.write("loadDeviceInfo 拿到 \(rows.count) 行，准备更新 UI")
         deviceInfo = rows
+        CrashLog.write("loadDeviceInfo UI 更新完成")
     }
     // 局域网扫描 5555
     func scanLAN() {
