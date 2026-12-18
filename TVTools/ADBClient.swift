@@ -826,7 +826,7 @@ final class ADBClient {
         }
         do {
             let writeOut = try await streamWriteCollect(
-                service: "shell:pm install-write -S \(data.count) \(session) base.apk -",
+                service: "shell:pm install-write -S \(data.count) \(session) base -",
                 data: data, progress: progress)
             log("install-write 回复: \(writeOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
             guard writeOut.contains("Success") else {
