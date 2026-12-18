@@ -261,13 +261,16 @@ final class TVViewModel: ObservableObject {
             let prefix = local.split(separator: ".").prefix(3).joined(separator: ".")
             appendLog("本机 \(local)，扫描 \(prefix).1-254")
             var found: [String] = []
-            await withTaskGroup(of: String?.self) { group in
-                for i in 1...254 {
-                    let host = "\(prefix).\(i)"
-                    if host == local { continue }
-                    group.addTask { await Self.probe(host) ? host : nil }
+            // 限并发 32：254 个 NWConnection 同时探会抢主线程和网络栈，扫描页明显卡
+            let hosts = (1...254).map { "\(prefix).\($0)" }.filter { $0 != local }
+            for batchStart in stride(from: 0, to: hosts.count, by: 32) {
+                let batch = Array(hosts[batchStart..<min(batchStart + 32, hosts.count)])
+                await withTaskGroup(of: String?.self) { group in
+                    for host in batch {
+                        group.addTask { await Self.probe(host) ? host : nil }
+                    }
+                    for await r in group { if let r { found.append(r) } }
                 }
-                for await r in group { if let r { found.append(r) } }
             }
             foundTVs = found.sorted()
             appendLog(found.isEmpty ? "没扫到开着 ADB 的电视：确认电视已开网络调试、同一 Wi-Fi、路由器没开设备隔离" : "扫到: \(foundTVs.joined(separator: ", "))")
@@ -1963,6 +1966,7 @@ struct BreathingDot: View {
 
 struct RadarView: View {
     @State private var sweep = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         ZStack {
             ForEach(1...3, id: \.self) { i in
@@ -1977,6 +1981,6 @@ struct RadarView: View {
         }
         .frame(height: 170)
         .frame(maxWidth: .infinity)
-        .onAppear { withAnimation(.linear(duration: 2.2).repeatForever(autoreverses: false)) { sweep = true } }
+        .onAppear { if !reduceMotion { withAnimation(.linear(duration: 2.2).repeatForever(autoreverses: false)) { sweep = true } } }
     }
 }
