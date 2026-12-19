@@ -23,6 +23,9 @@ jobs:
           sudo cp /tmp/xcodegen-dist/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
           xcodegen --version
 
+      - name: Download Metal toolchain (lens shader)
+        run: xcodebuild -downloadComponent MetalToolchain || true
+
       - name: Generate Xcode project
         run: xcodegen generate
 
@@ -75,6 +78,8 @@ jobs:
           unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-dist
           sudo cp /tmp/xcodegen-dist/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
           xcodegen generate
+      - name: Download Metal toolchain (lens shader)
+        run: xcodebuild -downloadComponent MetalToolchain || true
       - name: Build for simulator
         run: |
           xcodebuild -project TVTools.xcodeproj -scheme TVTools -configuration Debug \
