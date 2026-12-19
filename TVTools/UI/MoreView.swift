@@ -122,7 +122,7 @@ extension ContentView {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.1.0") · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.2.1") · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }

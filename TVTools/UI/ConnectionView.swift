@@ -159,7 +159,7 @@ extension ContentView {
                     Text(vm.receipt).font(.subheadline.bold()).foregroundStyle(.mint)
                     Spacer()
                     Button { vm.resetDelivery() } label: { Image(systemName: "xmark.circle.fill") }
-                        .accessibilityLabel("关闭结果")
+                        .accessibilityLabel("关闭结果").disabled(vm.isBusy)
                 }
                 if let file = vm.shareAPK {
                     ShareLink(item: file) { Label("分享或存储到「文件」", systemImage: "square.and.arrow.up") }
@@ -167,9 +167,18 @@ extension ContentView {
                 }
                 if !vm.savedPath.isEmpty {
                     Text(vm.savedPath).font(.caption.monospaced()).textSelection(.enabled)
-                    Text("在电视文件管理器打开上面的 APK，按系统提示确认。如果固件不提供安装入口，请勿反复重试。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("我已操作，检查电视") { vm.checkDelivery() }
+                    if vm.savedPath.contains("/Download/") {
+                        if !vm.hasRequestedInstaller {
+                            Button("在电视上确认安装") { vm.requestSavedInstall() }
+                                .buttonStyle(.borderedProminent).disabled(!vm.isConnected || vm.isBusy)
+                        } else {
+                            Text("如未显示弹窗，请用电视文件管理器打开上面的 APK。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if vm.savedPackage != nil || !vm.savedPath.isEmpty {
+                    Button("检查安装结果") { vm.checkDelivery() }
                         .buttonStyle(.bordered).disabled(!vm.isConnected || vm.isBusy)
                 }
             }

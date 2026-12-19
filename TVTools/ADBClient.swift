@@ -130,6 +130,7 @@ final class ADBClient {
     /// 遥控长连接 shell 流：打开一次反复发 input keyevent，不每键新建流。
     private var keyLocalID: UInt32 = 0
     private var keyRemoteID: UInt32 = 0
+    private var installChunk = 4096
     private var lastPort: UInt16 = 5555
 
     private struct Waiter {
@@ -240,6 +241,7 @@ final class ADBClient {
                     let text = String(decoding: msg.payload, as: UTF8.self)
                     locked {
                         banner = text
+                        installChunk = max(1, min(16384, Int(msg.arg1)))
                         connectedFlag = true
                         lastHost = trimmed
                         lastPort = port
@@ -363,7 +365,7 @@ final class ADBClient {
         }
     }
 
-    private func shellRaw(_ command: String) async throws -> String {
+    private func shellRaw(_ command: String, timeout: TimeInterval = 30) async throws -> String {
         guard isConnected else { throw ADBError.notConnected }
         let localID = allocateLocalID()
         var payload = Data("shell:\(command)".utf8)
@@ -373,7 +375,7 @@ final class ADBClient {
         var remoteID: UInt32 = 0
         var output = Data()
         while true {
-            let msg = try await readMessage(timeout: 30, step: "shell 等输出: \(command.prefix(40))")
+            let msg = try await readMessage(timeout: timeout, step: "shell 等输出: \(command.prefix(40))")
             // 只认本流的消息：上一条流的残留输出会让字段串位
             // （实机存储栏显示成构建指纹就是这么来的）
             if msg.arg1 != localID {
@@ -810,6 +812,41 @@ final class ADBClient {
 
     // MARK: - 流式安装（不落文件）
 
+    // One PackageInstaller transaction. Never retry a commit after losing the reply.
+    func sessionInstall(localURL: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> String {
+        await opMutex.acquire()
+        defer { opMutex.release() }
+        try await ensureConnected()
+        let bytes = try Data(contentsOf: localURL, options: .mappedIfSafe)
+        let start = try await shellRaw("pm install-create -r -S \(bytes.count)")
+        log("创建安装会话 \(start.prefix(140))")
+        guard let id = DeliveryPolicy.sessionID(start) else {
+            return "Failure [无法创建安装会话] " + String(start.prefix(240))
+        }
+        var submitted = false
+        do {
+            let reporter = TransferProgressReporter(progress)
+            let reply = try await streamWriteCollect(
+                service: "exec:pm install-write -S \(bytes.count) \(id) base.apk -",
+                data: bytes, progress: { reporter.report($0, $1) })
+            log("写入安装会话 \(reply.prefix(180))")
+            guard DeliveryPolicy.writeSucceeded(reply) else {
+                _ = try? await shellRaw("pm install-abandon \(id)")
+                return "Failure [系统未确认写入] " + String(reply.prefix(240))
+            }
+            log("提交本次安装，等待系统确认")
+            submitted = true
+            let result = try await shellRaw("pm install-commit \(id)", timeout: 120)
+            if !DeliveryPolicy.succeeded(result) && result.contains("Failure") {
+                _ = try? await shellRaw("pm install-abandon \(id)")
+            }
+            return result
+        } catch {
+            if !submitted { _ = try? await shellRaw("pm install-abandon \(id)") }
+            throw error
+        }
+    }
+
     /// Only one install request. An ambiguous response is never replayed.
     func streamInstall(localURL: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> String {
         let reporter = TransferProgressReporter(progress)
@@ -818,7 +855,8 @@ final class ADBClient {
         try await ensureConnected()
         let data = try Data(contentsOf: localURL, options: .mappedIfSafe)
         reporter.report(0, Int64(data.count))
-        return try await streamWriteCollect(service: "shell:pm install -r -t -S \(data.count)",
+        log("已请求系统包管理器流式安装，\(data.count) 字节")
+        return try await streamWriteCollect(service: "exec:cmd package install -r -S \(data.count)",
                                             data: data, progress: { reporter.report($0, $1) })
     }
 
@@ -826,7 +864,7 @@ final class ADBClient {
                                     progress: @escaping (Int64, Int64) -> Void) async throws -> String {
         let (localID, remoteID) = try await openStream(service: service, step: "流式安装等电视接受")
         var output = Data()
-        let chunkSize = 16 * 1024
+        let chunkSize = locked { installChunk }
         var offset = 0
         var earlyClose = false
         while offset < data.count && !earlyClose {
@@ -882,7 +920,12 @@ final class ADBClient {
                 }
             }
         }
-        return String(decoding: output, as: UTF8.self)
+        try? await sendMessage(command: ADBCommand.clse, arg0: localID, arg1: remoteID, payload: Data())
+        let result = String(decoding: output, as: UTF8.self)
+        if offset != data.count && !DeliveryPolicy.denied(result) {
+            throw DeliveryError("电视提前结束安装，已发送 \(offset)/\(data.count) 字节。\(result.prefix(160))")
+        }
+        return result
     }
 
     private func pullFileRaw(remotePath: String) async throws -> Data {

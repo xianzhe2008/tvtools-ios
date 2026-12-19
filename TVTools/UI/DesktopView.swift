@@ -19,8 +19,8 @@ extension ContentView {
                     Button { tab = 0 } label: {
                         Label("连接电视 · 同一 Wi-Fi", systemImage: "wifi").frame(maxWidth: .infinity)
                     }.buttonStyle(.bordered).tint(.mint)
-                } else if vm.manualDelivery {
-                    Label("手动安装模式 · 只传文件，不自动弹窗。请在电视文件管理器中确认安装。", systemImage: "hand.tap")
+                } else if vm.deniedInSession {
+                    Label("电视已拒绝静默安装。可选择「在电视上确认安装」，只请求一次。", systemImage: "hand.tap")
                         .font(.footnote).foregroundStyle(.orange)
                 }
                 if storePage == 0 {
@@ -81,7 +81,7 @@ extension ContentView {
             }
             Divider()
             Text("先试用，再选主页").font(.headline)
-            Text("① 获取适配版本，在电视确认安装。\n② 刷新桌面，打开 Aerial 试用。\n③ 在系统选择主页后，点「实测主页键」。")
+            Text("① 获取适配版本，选择「直接安装到电视」。\n② 刷新桌面，打开 Aerial 试用。\n③ 在系统选择主页后，点「实测主页键」。")
                 .font(.footnote).lineSpacing(4)
             Text("保留原厂桌面。部分电视限制更换主页，固件开机广告可能仍会出现。")
                 .font(.caption).foregroundStyle(.secondary)

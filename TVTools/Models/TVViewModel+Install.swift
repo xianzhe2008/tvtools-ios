@@ -12,10 +12,12 @@ extension TVViewModel {
     func resetDelivery() {
         installError = ""; receipt = ""; savedPath = ""; savedPackage = nil
         desktopNextStep = ""
+        hasRequestedInstaller = false; savedLength = 0
+        savedIsDesktop = false; previousInstall = nil
         if let file = shareAPK { try? FileManager.default.removeItem(at: file) }
         shareAPK = nil
     }
-    func installAPK(url: URL, setHomePackage: String? = nil) {
+    func installAPK(url: URL, setHomePackage: String? = nil, mode: DeliveryPolicy.Mode) {
         guard !isBusy, isConnected, url.pathExtension.lowercased() == "apk" else { appendLog("请先连接电视并选择 APK 文件"); return }
         isBusy = true
         resetDelivery()
@@ -33,7 +35,7 @@ extension TVViewModel {
                 let header = try handle.read(upToCount: 4)
                 try handle.close()
                 guard header == Data([0x50, 0x4B, 0x03, 0x04]) else { throw DeliveryError("请选择有效的 APK 文件") }
-                try await pushAndInstall(tempURL: tempURL, setHomePackage: setHomePackage)
+                try await pushAndInstall(tempURL: tempURL, setHomePackage: setHomePackage, mode: mode)
             } catch {
                 installError = error.localizedDescription
                 appendLog("安装失败: \(error.localizedDescription)\n下一步：\(failureAdvice(error))")
@@ -73,8 +75,8 @@ extension TVViewModel {
     }
     func probeWritableDir(manual: Bool) async -> String? {
         let folders = ["/sdcard/Download", "/storage/emulated/0/Download", "/mnt/sdcard/Download"]
-        let candidates = manual ? folders : folders + ["/data/local/tmp", "/sdcard"]
-        if let writableDir, candidates.contains(writableDir) { return writableDir }
+        let candidates = manual ? folders : ["/data/local/tmp"] + folders
+        if manual, let writableDir, candidates.contains(writableDir) { return writableDir }
         let script = candidates.map {
             "if [ -d \($0) ] && [ -w \($0) ]; then echo OK:\($0); exit 0; fi"
         }.joined(separator: "; ")
@@ -87,11 +89,12 @@ extension TVViewModel {
     }
 
     func detectInstallPolicy() async {
-        guard brandKind.contains("TCL"), !manualDelivery else { return }
+        guard brandKind.contains("TCL"), !deniedInSession else { return }
         installPhase = "正在检测电视安装策略…"
         let reply = (try? await client.shell("getprop persist.tcl.debug.installapk; content query --uri content://com.tcl.providers.config/InstallConfig --projection config_content")) ?? ""
         if DesktopParser.lines(reply).first == "0" || DeliveryPolicy.denied(reply) {
             deniedInSession = true
+            appendLog("电视报告已禁用静默安装。使用系统确认界面，不发静默安装命令。")
         }
     }
 
@@ -104,57 +107,162 @@ extension TVViewModel {
         let out = (try? await client.shell("dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity|mResumedActivity' | head -2")) ?? ""
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    func pushAndInstall(tempURL: URL, setHomePackage: String?, expectedPackage: String? = nil, saveOnly: Bool = false) async throws {
+    // nil = query failed, empty = confirmed absent, nonempty = installed state
+    func installedFingerprint(_ pkg: String) async -> String? {
+        guard AndroidIdentifier.validPackage(pkg) else { return nil }
+        do {
+            let rows = try await client.shell("pm list packages \(pkg)")
+            if DesktopParser.lines(rows).isEmpty { return "" }
+            guard let list = DesktopParser.packages(rows) else { return nil }
+            guard list.contains(pkg) else { return "" }
+            let response = try await client.shell("pm path \(pkg); dumpsys package \(pkg) | grep -E 'versionName=|lastUpdateTime='")
+            guard let path = DeliveryPolicy.packagePath(response) else { return nil }
+            let version = DesktopParser.lines(response).filter { $0.hasPrefix("versionName=") || $0.hasPrefix("lastUpdateTime=") }
+            return ([path] + version).joined(separator: " ")
+        } catch { return nil }
+    }
+
+    func requestSavedInstall() {
+        guard isConnected, !isBusy, !hasRequestedInstaller, savedPath.contains("/Download/") else { return }
+        isBusy = true
+        installError = ""
+        Task {
+            defer { clearTransferProgress(); isBusy = false }
+            do {
+                if let pkg = savedPackage {
+                    previousInstall = await installedFingerprint(pkg)
+                    if savedIsDesktop && previousInstall != "" {
+                        try await requireFallback(for: pkg)
+                    }
+                }
+                try await presentInstaller()
+            } catch { installError = error.localizedDescription; appendLog(installError) }
+        }
+    }
+
+    func requireFallback(for package: String) async throws {
+        await inspectDesktops()
+        guard let report = desktopReport, report.querySupported,
+              report.candidates.contains(where: { $0.package != package && report.isEnabled($0) == true }) else {
+            throw DeliveryError("升级前未确认独立的可用回退桌面，已阻止升级。请先恢复原厂桌面。")
+        }
+    }
+
+    private func presentInstaller() async throws {
+        guard !hasRequestedInstaller, savedLength > 0, savedPath.contains("/Download/"),
+              await remoteFileSize(savedPath) == savedLength else {
+            throw DeliveryError("未能复核电视上的 APK，未发出安装请求。")
+        }
+        hasRequestedInstaller = true
+        installPhase = "请在电视上确认安装…"
+        appendLog("请求电视安装界面一次 \(savedPath)")
+        let uri = shellQuote("file://" + savedPath)
+        let result = try await client.shellOnce("am start -a android.intent.action.VIEW -d \(uri) -t application/vnd.android.package-archive")
+        appendLog("系统安装界面回复 \(result.prefix(300))")
+        if DeliveryPolicy.installerError(result) {
+            receipt = "电视未接受安装界面请求"
+            installError = String(result.prefix(200))
+            return
+        }
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        let top = DesktopParser.foreground(await topActivity())
+        appendLog("请求后前台 \(top?.id ?? "未知")")
+        let shown = top?.package.lowercased().contains("installer") == true
+        receipt = shown ? "安装界面已打开，请在电视上确认" : "已请求安装，未确认弹窗 · 请看电视"
+        if let pkg = savedPackage {
+            for delay in [0, 2, 3, 4] {
+                if delay > 0 { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
+                guard isConnected else { break }
+                installPhase = "等待电视安装结果 · 可用遥控器确认"
+                if await verifyChange(pkg) { return }
+            }
+            appendLog("未检测到目标包变化，未重复启动安装器。可手动检查结果。")
+        }
+    }
+
+    func verifyChange(_ pkg: String) async -> Bool {
+        let now = await installedFingerprint(pkg)
+        guard DeliveryPolicy.changed(before: previousInstall, after: now) else { return false }
+        previousInstall = now
+        receipt = "已检测到 \(pkg) 新装或更新"
+        appendLog(receipt + " " + (now ?? ""))
+        savedPath = ""; savedPackage = nil; installError = ""
+        if savedIsDesktop { await setupDesktop(package: pkg) }
+        try? await refreshPackages()
+        return true
+    }
+
+    func pushAndInstall(tempURL: URL, setHomePackage: String?, expectedPackage: String? = nil, mode: DeliveryPolicy.Mode = .direct) async throws {
         let pkg = expectedPackage ?? setHomePackage
         if let pkg, !AndroidIdentifier.validPackage(pkg) { throw DeliveryError("无效包名") }
         let total = Int64(try tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
         guard total > 4, total <= 512 * 1_048_576 else { throw DeliveryError("文件大小异常或超过 512 MB") }
-        if !saveOnly { await detectInstallPolicy() }
-        let manual = saveOnly || manualDelivery
-        let dir = await probeWritableDir(manual: manual)
+        if mode == .direct { await detectInstallPolicy() }
+        let route = DeliveryPolicy.route(mode, denied: deniedInSession, banner: client.deviceBanner, sdk: sdkInt, preferSession: brandKind.contains("TCL"))
+        savedPackage = pkg
+        savedIsDesktop = setHomePackage != nil
+        if let pkg { previousInstall = await installedFingerprint(pkg) }
+        appendLog("安装任务 \(pkg ?? "本地 APK") · SDK \(sdkInt) · \(route)")
         let out: String
-        beginTransfer(totalBytes: total, label: "正在传输到电视…")
+        beginTransfer(totalBytes: total, label: (route == .stream || route == .session) ? "正在传输并请求安装…" : "正在传输到电视…")
         let generation = progressGeneration
         let report: (Int64, Int64) -> Void = { [weak self] sent, total in
             Task { @MainActor in self?.updateProgress(sentBytes: sent, totalBytes: total, generation: generation) }
         }
-        if let dir {
+        receipt = "安装结果待确认"
+        if route == .session {
+            out = try await client.sessionInstall(localURL: tempURL, progress: report)
+        } else if route == .stream {
+            out = try await client.streamInstall(localURL: tempURL, progress: report)
+        } else {
+            guard let dir = await probeWritableDir(manual: route != .legacy) else {
+                throw DeliveryError("电视没有可用的安装目录，未发出安装请求。")
+            }
             let path = "\(dir)/\(pkg ?? "TVTools")-\(UUID().uuidString.prefix(6)).apk"
             try await client.pushFile(localURL: tempURL, remotePath: path, progress: report)
-            guard await remoteFileSize(path) == total else { throw DeliveryError("电视文件大小未核实，已停止安装。请检查可用空间。") }
+            guard await remoteFileSize(path) == total else { throw DeliveryError("电视文件长度未确认，未发出安装请求。") }
             savedPath = path
-            savedPackage = pkg
-            appendLog("已传输并核对长度 \(total) 字节，位置 \(path)")
+            savedLength = total
+            appendLog("已核对 \(total) 字节，位置 \(path)")
             receipt = "文件已送达，尚未确认安装"
-            if manual {
-                receipt = "已传到电视 · 等待手动安装"
+            switch route {
+            case .save:
+                receipt = "仅传文件完成 · 未发起安装"
+                appendLog(receipt)
                 return
+            case .confirm:
+                try await presentInstaller()
+                return
+            case .legacy:
+                installPhase = "正在请求系统安装…"
+                appendLog("已请求系统包管理器安装一次")
+                out = try await client.shellOnce("pm install -r \(shellQuote(path))")
+            case .stream, .session: throw DeliveryError("安装路径无效")
             }
-            installPhase = "电视正在安装…"
-            out = try await client.shellOnce("pm install -r -t \(shellQuote(path))")
-        } else {
-            guard !manual else { throw DeliveryError("无法写入电视 Download 文件夹。可将 APK 存到 iPhone，再用电视支持的方式安装。") }
-            out = try await client.streamInstall(localURL: tempURL, progress: report)
         }
         appendLog("安装回复 \(out.prefix(250))")
         if DeliveryPolicy.denied(out) {
             deniedInSession = true
-            if savedPath.isEmpty { throw DeliveryError("电视拒绝静默安装，未保存文件。可改用仅传文件。") }
-            receipt = "已传到电视 · 系统拒绝静默安装"
+            receipt = "系统拒绝直接安装 · 已停止"
+            installError = savedPath.hasSuffix(".apk") && savedPath.contains("/Download/")
+                ? "可点下方按钮，在电视上确认安装。"
+                : "请点「获取」，选择「在电视上确认安装」。"
             return
         }
         guard DeliveryPolicy.succeeded(out) else {
+            receipt = "安装未确认 · 未自动重试"
             throw DeliveryError("电视未确认安装。\(out.isEmpty ? "没有返回结果，请在电视核对。" : String(out.prefix(140)))")
         }
         if let pkg {
             let result = try await client.shell("pm path \(pkg)")
-            guard DesktopParser.lines(result).contains(where: { $0.hasPrefix("package:/") }) else {
+            guard DeliveryPolicy.packagePath(result) != nil else {
                 throw DeliveryError("系统报告成功，但未查到目标包，请检查电视。")
             }
         }
         if !savedPath.isEmpty { _ = try? await client.shellOnce("rm -f \(shellQuote(savedPath))") }
         savedPath = ""; savedPackage = nil
         receipt = "电视已报告安装成功"
+        appendLog("已核对安装结果 \(pkg ?? "本地 APK")")
         if let pkg = setHomePackage { await setupDesktop(package: pkg) }
         try? await refreshPackages()
     }
@@ -221,15 +329,15 @@ extension TVViewModel {
             catalogLoading = false
         }
     }
-    func fetch(_ item: StoreItem, export: Bool = false, saveOnly: Bool = false) {
+    func fetch(_ item: StoreItem, export: Bool = false, mode: DeliveryPolicy.Mode = .direct) {
         guard export || item.supports(sdkInt) else { installError = "不支持这台电视的 Android 版本"; return }
         let app = CatalogApp(name: item.name, package: item.package, version: item.version,
                              url: item.url, desc: item.info)
         installCatalogApp(app, setHome: item.desktop, expectedSHA256: item.hash, expectedBytes: item.bytes,
-                          export: export, saveOnly: saveOnly)
+                          export: export, mode: mode)
     }
 
-    func installCatalogApp(_ app: CatalogApp, setHome: Bool, expectedSHA256: String? = nil, expectedBytes: Int? = nil, export: Bool = false, saveOnly: Bool = false) {
+    func installCatalogApp(_ app: CatalogApp, setHome: Bool, expectedSHA256: String? = nil, expectedBytes: Int? = nil, export: Bool = false, mode: DeliveryPolicy.Mode = .direct) {
         guard export || isConnected, AndroidIdentifier.validPackage(app.package) else { installError = "请连接电视并检查包名"; return }
         guard !isBusy else { installError = "已有任务在进行，等它完成或先取消。"; return }
         isBusy = true
@@ -241,16 +349,10 @@ extension TVViewModel {
             do {
                 guard let url = URL(string: app.url), url.scheme == "https",
                       ["tvdesktop-tools.app.workbuddy.host", "github.com"].contains(url.host ?? "") else { throw URLError(.badURL) }
-                if setHome && !manualDelivery && !saveOnly && !export {
+                if setHome && mode != .save && !export {
                     let all = (try? await client.shell("pm list packages")).flatMap(DesktopParser.packages)
                     guard let all else { throw DeliveryError("无法确定是否已安装该桌面；先刷新应用清单") }
-                    if all.contains(app.package) {
-                        await inspectDesktops()
-                        guard let report = desktopReport, report.querySupported,
-                              report.candidates.contains(where: { $0.package != app.package && report.isEnabled($0) == true }) else {
-                            throw DeliveryError("升级前未确认独立的可用回退桌面，已阻止升级；请先恢复原厂桌面")
-                        }
-                    }
+                    if all.contains(app.package) { try await requireFallback(for: app.package) }
                 }
                 let dl = APKDownloader(); downloader = dl; isDownloading = true
                 dl.onProgress = { [weak self, weak dl] written, expected in
@@ -314,7 +416,7 @@ extension TVViewModel {
                 } else {
                     defer { try? FileManager.default.removeItem(at: tempURL) }
                     try await pushAndInstall(tempURL: tempURL, setHomePackage: setHome ? app.package : nil,
-                                             expectedPackage: app.package, saveOnly: saveOnly)
+                                             expectedPackage: app.package, mode: mode)
                 }
             } catch let error where error is CancellationError || Task.isCancelled {
                 try? FileManager.default.removeItem(at: tempURL)

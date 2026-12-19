@@ -6,6 +6,7 @@ struct ContentView: View {
     @StateObject var vm = TVViewModel()
     @State var tab = 0
     @State var showingFilePicker = false
+    @State var localAPK: URL?
     @State var showingAppreciation = false
     @State var pendingAction: (String, String)?
     @State var pendingCatalog: (CatalogApp, Bool)?
@@ -62,7 +63,17 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $showingAppreciation) { AppreciationView() }
         .sensoryFeedback(.selection, trigger: tab)
         .fileImporter(isPresented: $showingFilePicker, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
-            if case .success(let urls) = result, let url = urls.first { vm.installAPK(url: url) }
+            if case .success(let urls) = result, let url = urls.first { localAPK = url }
+        }
+        .alert("本地 APK", isPresented: Binding(get: { localAPK != nil }, set: { if !$0 { localAPK = nil } }), presenting: localAPK) { url in
+            if !vm.deniedInSession {
+                Button("直接安装到电视") { vm.installAPK(url: url, mode: .direct) }
+            }
+            Button("在电视上确认安装") { vm.installAPK(url: url, mode: .confirm) }
+            Button("仅传文件") { vm.installAPK(url: url, mode: .save) }
+            Button("取消", role: .cancel) {}
+        } message: { url in
+            Text("请核对来源。文件名为 " + url.lastPathComponent)
         }
         .alert("确认操作？", isPresented: Binding(get: { pendingAction != nil }, set: { if !$0 { pendingAction = nil } })) {
             Button("取消", role: .cancel) { pendingAction = nil }
@@ -91,24 +102,26 @@ struct ContentView: View {
             get: { selectedItem != nil }, set: { if !$0 { selectedItem = nil } }
         ), presenting: selectedItem) { item in
             if vm.isConnected && item.supports(vm.sdkInt) {
-                if !vm.manualDelivery {
-                    Button("校验并安装到电视") { vm.fetch(item) }
+                if !vm.deniedInSession {
+                    Button("直接安装到电视") { vm.fetch(item) }
                 }
-                Button("仅传到电视 Download") { vm.fetch(item, saveOnly: true) }
+                Button("在电视上确认安装") { vm.fetch(item, mode: .confirm) }
+                Button("仅传文件到 Download") { vm.fetch(item, mode: .save) }
             }
             Button("下载到 iPhone") { vm.fetch(item, export: true) }
             Button("取消", role: .cancel) {}
         } message: { item in
-            Text("\(item.info)\n\(item.package) · \(item.version)\n来自 GitHub 发布页，核对 SHA-256 后交付。\(item.desktop ? "不会自动改主页或移除原厂桌面。" : "")\(vm.manualDelivery ? "\n当前电视采用手动安装。" : "")")
+            Text("\(item.info)\n\(item.package) · \(item.version)\n来自 GitHub 发布页，核对 SHA-256 后交付。\(item.desktop ? "不会自动改主页或移除原厂桌面。" : "")\n直接安装可能没有弹窗。检测到静默安装受限时，改为请求电视确认一次。")
         }
-        .alert("安装到电视？", isPresented: Binding(get: { pendingCatalog != nil }, set: { if !$0 { pendingCatalog = nil } })) {
-            Button("取消", role: .cancel) { pendingCatalog = nil }
-            Button(vm.manualDelivery ? "下载并传到电视" : "下载并安装") {
-                if let (app, home) = pendingCatalog { vm.installCatalogApp(app, setHome: home) }
-                pendingCatalog = nil
+        .alert("安装到电视？", isPresented: Binding(get: { pendingCatalog != nil }, set: { if !$0 { pendingCatalog = nil } }), presenting: pendingCatalog) { entry in
+            if !vm.deniedInSession {
+                Button("直接安装到电视") { vm.installCatalogApp(entry.0, setHome: entry.1) }
             }
-        } message: {
-            Text(pendingCatalog.map { "\($0.0.name) \($0.0.version)\($0.0.variantBadge.map { "（\($0)）" } ?? "")\n\($0.0.desc)\($0.0.variantNote.map { "\n\($0)" } ?? "")\n来源：原工具云端清单，未提供发布方校验值。\($0.1 ? "装完自动核对 HOME 入口并上屏下一步，默认桌面/守护请在电视上手动确认。" : "")" } ?? "")
+            Button("在电视上确认安装") { vm.installCatalogApp(entry.0, setHome: entry.1, mode: .confirm) }
+            Button("仅传文件") { vm.installCatalogApp(entry.0, setHome: entry.1, mode: .save) }
+            Button("取消", role: .cancel) {}
+        } message: { entry in
+            Text("\(entry.0.name) \(entry.0.version)\n\(entry.0.desc)\n原工具云端清单，未提供发布方校验值。请确认来源可信。")
         }
     }
 

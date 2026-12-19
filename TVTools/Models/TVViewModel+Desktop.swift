@@ -152,11 +152,13 @@ extension TVViewModel {
         Task {
             defer { isBusy = false }
             do {
+                if let pkg = savedPackage, await verifyChange(pkg) { return }
                 try await refreshPackages()
                 await inspectDesktops()
                 if let pkg = savedPackage {
-                    receipt = packages.contains(pkg) ? "已查到目标应用 · 请在电视核对版本" : "暂未查到目标应用 · 请在电视确认安装"
+                    receipt = packages.contains(pkg) ? "应用已存在，未确认本次更新" : "暂未查到目标应用 · 请在电视确认安装"
                 } else { receipt = "已刷新应用与桌面，请核对应用列表" }
+                appendLog(receipt)
             } catch { receipt = "查询未完成，请检查连接后重试" }
         }
     }

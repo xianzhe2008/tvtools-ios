@@ -51,9 +51,10 @@ final class TVViewModel: ObservableObject {
     @Published var settingsNote = ""
     @Published var sendingSettings = false
     @Published var deniedInSession = false
-    var manualDelivery: Bool {
-        DeliveryPolicy.manual(model: deviceInfo.first { $0.0 == "型号" }?.1 ?? "", deniedInSession: deniedInSession)
-    }
+    @Published var hasRequestedInstaller = false
+    var savedLength: Int64 = 0
+    var previousInstall: String?
+    var savedIsDesktop = false
     var scanTask: Task<Void, Never>?
     @Published var catalogTitle = ""
     @Published var screenshot: UIImage?

@@ -138,8 +138,53 @@ enum DeliveryPolicy {
             value.range(of: #"install_switch_flag\s*[:=]\s*0\b"#, options: .regularExpression) != nil
     }
 
-    static func manual(model: String, deniedInSession: Bool) -> Bool {
-        deniedInSession || model.lowercased().contains("x32a0")
+    enum Mode { case direct, confirm, save }
+    enum Route: Equatable { case session, stream, legacy, confirm, save }
+
+    static func route(_ mode: Mode, denied: Bool, banner: String, sdk: Int, preferSession: Bool = false) -> Route {
+        if mode == .save { return .save }
+        if mode == .confirm || denied { return .confirm }
+        let fields = banner.replacingOccurrences(of: "\0", with: "").components(separatedBy: ";")
+        let cmd = fields.contains { field in
+            let part = field.components(separatedBy: "features=")
+            return part.count == 2 && part[1].split(separator: ",").contains("cmd")
+        }
+        if preferSession && sdk >= 21 { return .session }
+        if cmd && (sdk == 0 || sdk >= 24) { return .stream }
+        return sdk >= 21 ? .session : .legacy
+    }
+
+    static func sessionID(_ response: String) -> Int? {
+        guard !denied(response) else { return nil }
+        let lines = DesktopParser.lines(response)
+        guard let line = lines.last, line.hasPrefix("Success: created install session ["),
+              line.hasSuffix("]"), let bracket = line.lastIndex(of: "["),
+              let value = Int(line[line.index(after: bracket)...].dropLast()), value > 0, value <= Int32.max else { return nil }
+        return value
+    }
+
+    static func writeSucceeded(_ reply: String) -> Bool {
+        guard !denied(reply), let line = DesktopParser.lines(reply).last else { return false }
+        return line == "Success" || line.hasPrefix("Success: streamed ")
+    }
+
+    static func installerError(_ reply: String) -> Bool {
+        let text = reply.lowercased()
+        return ["error:", "exception", "permission denial", "unable to resolve",
+                "not found", "not allowed", "does not exist"].contains { text.contains($0) }
+    }
+
+    static func changed(before: String?, after: String?) -> Bool {
+        guard let before, let after, !after.isEmpty else { return false }
+        return before != after
+    }
+
+    static func packagePath(_ reply: String) -> String? {
+        linesForPackage(reply).first
+    }
+
+    static func linesForPackage(_ reply: String) -> [String] {
+        DesktopParser.lines(reply).filter { $0.hasPrefix("package:/") && $0.hasSuffix(".apk") }
     }
 
     static func succeeded(_ reply: String) -> Bool {

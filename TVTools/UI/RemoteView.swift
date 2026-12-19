@@ -3,30 +3,16 @@ import UIKit
 import UniformTypeIdentifiers
 
 extension ContentView {
-    // MARK: 遥控页
     var remoteTab: some View {
-        ScrollView(showsIndicators: false) {
+        RemoteSurface(vm: vm, connect: { tab = 0 }) { remoteExtras }
+    }
+
+    var remoteExtras: some View {
+        ScrollView {
             LazyVStack(spacing: 16) {
                 panel {
-                    SectionHeader(title: "遥控器", subtitle: vm.isConnected ? "按键直达电视" : "先连接电视才能用")
-                    if !vm.settingsNote.isEmpty { Text(vm.settingsNote).font(.caption).foregroundStyle(.mint) }
-                    dpad.frame(maxWidth: .infinity).padding(.vertical, 6)
-                    HStack(spacing: 10) {
-                        remotePill("返回", "arrow.uturn.backward", 4)
-                        remotePill("主页", "house.fill", 3)
-                        remotePill("菜单", "line.3.horizontal", 82)
-                    }
-                    HStack(spacing: 10) {
-                        remotePill("音量−", "speaker.minus.fill", 25)
-                        remotePill("静音", "speaker.slash.fill", 164)
-                        remotePill("音量+", "speaker.plus.fill", 24)
-                    }
-                    HStack(spacing: 10) {
-                        remotePill("电源", "power", 26)
-                        remotePill("信号源", "rectangle.on.rectangle", 178)
-                        remotePill("设置", "gearshape.fill", 176)
-                    }
-                    HStack(spacing: 10) {
+                    SectionHeader(title: "电视设置")
+                    HStack {
                         GhostButton(title: "网络设置", symbol: "wifi", disabled: !vm.isConnected || vm.isBusy) {
                             vm.shellLogged("am start -a android.settings.WIFI_SETTINGS", label: "网络设置启动请求")
                         }
@@ -34,6 +20,7 @@ extension ContentView {
                             vm.openTVSettings()
                         }
                     }
+                    if !vm.settingsNote.isEmpty { Text(vm.settingsNote).font(.caption) }
                 }
                 panel {
                     SectionHeader(title: "电视截图", subtitle: "看看电视现在显示什么")
@@ -89,44 +76,6 @@ extension ContentView {
         }
     }
 
-    var dpad: some View {
-        ZStack {
-            Circle()
-                .fill(LinearGradient(colors: [Color(red: 0.16, green: 0.17, blue: 0.24),
-                                              Color(red: 0.05, green: 0.05, blue: 0.09)],
-                                     startPoint: .topLeading, endPoint: .bottomTrailing))
-                .frame(width: 248, height: 248)
-                .overlay(Circle().stroke(LinearGradient(colors: [.white.opacity(0.4), .white.opacity(0.05)],
-                                                         startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1))
-                .shadow(color: .black.opacity(0.55), radius: 24, y: 14)
-            Circle().stroke(.white.opacity(0.07), lineWidth: 1).frame(width: 168, height: 168)
-            dpadKey("chevron.up", 19, "上").offset(y: -86)
-            dpadKey("chevron.down", 20, "下").offset(y: 86)
-            dpadKey("chevron.left", 21, "左").offset(x: -86)
-            dpadKey("chevron.right", 22, "右").offset(x: 86)
-            Button { vm.keyEvent(23, "确认") } label: {
-                Text("确认").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
-                    .frame(width: 92, height: 92)
-                    .background(LinearGradient(colors: [.teal, .mint.opacity(0.65)], startPoint: .topLeading, endPoint: .bottomTrailing), in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.4), lineWidth: 0.9))
-                    .shadow(color: .teal.opacity(0.30), radius: 16, y: 7)
-            }
-            .buttonStyle(LiquidPress(cornerRadius: 46)).disabled(!vm.isConnected).opacity(vm.isConnected ? 1 : 0.45)
-        }
-        .frame(width: 260, height: 260)
-    }
-
-    func dpadKey(_ symbol: String, _ code: Int, _ name: String) -> some View {
-        Button { vm.keyEvent(code, name) } label: {
-            Image(systemName: symbol)
-                .font(.system(size: 24, weight: .semibold)).foregroundStyle(.white)
-                .frame(width: 62, height: 62)
-                .background(.white.opacity(0.09), in: Circle())
-                .overlay(Circle().stroke(.white.opacity(0.22), lineWidth: 0.8))
-        }
-        .buttonStyle(LiquidPress(cornerRadius: 31)).disabled(!vm.isConnected).opacity(vm.isConnected ? 1 : 0.45)
-    }
-
     func remotePill(_ title: String, _ symbol: String, _ code: Int) -> some View {
         Button { vm.keyEvent(code, title) } label: {
             HStack(spacing: 6) {
@@ -142,4 +91,198 @@ extension ContentView {
     }
 
 
+}
+
+private struct RemoteSurface<Extras: View>: View {
+    @ObservedObject var vm: TVViewModel
+    let connect: () -> Void
+    @ViewBuilder let extras: () -> Extras
+    @State private var showTools = false
+    @State private var powerPrompt = false
+    @AppStorage("tvtools.remote.touch") private var touch = false
+    @AppStorage("tvtools.remote.right") private var right = true
+
+    var body: some View {
+        GeometryReader { geo in
+            let short = geo.size.height < 515
+            let gap: CGFloat = short ? 8 : 13
+            let key: CGFloat = short ? 46 : 58
+            let reserved: CGFloat = !short && geo.size.height >= 558 ? 42 : 0
+            let deck = max(154, min(318, geo.size.width - 32, geo.size.height - 3 * key - 5 * gap - 56 - reserved))
+            VStack(spacing: gap) {
+                HStack(spacing: 10) {
+                    Button { powerPrompt = true } label: {
+                        Image(systemName: "power").font(.title3.bold()).foregroundStyle(.red)
+                            .frame(width: 48, height: 48)
+                            .background(Color.red.opacity(0.13), in: Circle())
+                            .contentShape(Circle())
+                    }.accessibilityLabel("电视电源").disabled(!vm.isConnected)
+                    Spacer()
+                    Button { showTools = true } label: {
+                        Label("工具", systemImage: "slider.horizontal.3").font(.subheadline.bold())
+                            .padding(.horizontal, 16).frame(height: 46)
+                            .background(.white.opacity(0.09), in: Capsule())
+                    }
+                    Button { vm.openTVSettings() } label: {
+                        Image(systemName: "gearshape.fill").font(.title3)
+                            .frame(width: 48, height: 48)
+                            .background(.white.opacity(0.09), in: Circle())
+                    }.accessibilityLabel("电视设置")
+                        .disabled(!vm.isConnected || vm.isBusy || vm.sendingSettings)
+                }
+                if !vm.isConnected {
+                    Button("连接电视") { connect() }.frame(minHeight: 38).foregroundStyle(.mint)
+                } else {
+                    Picker("操作方式", selection: $touch) {
+                        Text("方向键").tag(false)
+                        Text("触控板").tag(true)
+                    }.pickerStyle(.segmented).frame(maxWidth: 285)
+                }
+                Spacer(minLength: 0)
+                if reserved > 0 && !vm.settingsNote.isEmpty {
+                    Text(vm.settingsNote).font(.caption).foregroundStyle(.secondary).lineLimit(2).frame(maxHeight: 28)
+                }
+                HStack(spacing: 10) {
+                    remoteKey("音量减", "speaker.minus.fill", 25, height: key, repeatable: true)
+                    remoteKey("静音", "speaker.slash.fill", 164, height: key)
+                    remoteKey("音量加", "speaker.plus.fill", 24, height: key, repeatable: true)
+                }
+                Group {
+                    if touch && vm.isConnected {
+                        ThumbTrackpad(send: send)
+                    } else {
+                        pad(size: deck)
+                    }
+                }.frame(width: deck, height: deck)
+                .disabled(!vm.isConnected).opacity(vm.isConnected ? 1 : 0.45)
+                HStack(spacing: 10) {
+                    if !right { backKey(key) }
+                    remoteKey("菜单", "line.3.horizontal", 82, height: key, caption: true)
+                    remoteKey("主页", "house.fill", 3, height: key, caption: true)
+                    if right { backKey(key) }
+                }
+            }
+            .frame(maxWidth: 440)
+            .padding(.horizontal, 16).padding(.bottom, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        }
+        .confirmationDialog("切换电视电源？", isPresented: $powerPrompt, titleVisibility: .visible) {
+            Button("发送电源键", role: .destructive) { send(26, "电源") }
+            Button("取消", role: .cancel) {}
+        } message: { Text("电视待机后，手机可能无法再次唤醒它。") }
+        .sheet(isPresented: $showTools) {
+            NavigationStack {
+                VStack {
+                    Picker("常用手", selection: $right) {
+                        Text("返回键靠左").tag(false)
+                        Text("返回键靠右").tag(true)
+                    }.pickerStyle(.segmented).padding(.horizontal)
+                    extras()
+                }
+                .navigationTitle("遥控工具").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("完成") { showTools = false } }
+                }
+            }.preferredColorScheme(.dark)
+        }
+    }
+
+    private func send(_ code: Int, _ name: String) {
+        guard vm.isConnected else { return }
+        if [19,20,21,22,24,25].contains(code), vm.pendingKeys.count >= 3 { return }
+        vm.keyEvent(code, name)
+    }
+
+    private func backKey(_ height: CGFloat) -> some View {
+        remoteKey("返回", "arrow.uturn.backward", 4, height: height, caption: true, accent: true)
+    }
+
+    private func remoteKey(_ title: String, _ icon: String, _ code: Int, height: CGFloat,
+                           repeatable: Bool = false, caption: Bool = false, accent: Bool = false) -> some View {
+        Button { send(code, title) } label: {
+            VStack(spacing: 2) {
+                Image(systemName: icon).font(.system(size: caption ? 19 : 23, weight: .semibold))
+                if caption { Text(title).font(.system(size: 12, weight: .medium)) }
+            }
+            .frame(maxWidth: .infinity).frame(height: height)
+            .foregroundStyle(accent ? Color.mint : Color.white)
+            .background(accent ? Color.mint.opacity(0.16) : Color.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 18))
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title).buttonRepeatBehavior(repeatable ? .enabled : .disabled)
+        .buttonStyle(LiquidPress()).disabled(!vm.isConnected).opacity(vm.isConnected ? 1 : 0.45)
+    }
+
+    private func pad(size: CGFloat) -> some View {
+        let space: CGFloat = size < 220 ? 5 : 9
+        let edge = (size - space * 2) * 0.306
+        let center = size - 2 * (edge + space)
+        return VStack(spacing: space) {
+            arrow("上", "chevron.up", 19, size * 0.56, edge)
+            HStack(spacing: space) {
+                arrow("左", "chevron.left", 21, edge, center)
+                Button { send(23, "确认") } label: {
+                    Text("确认").font(.system(size: min(22, center / 3), weight: .bold))
+                        .foregroundStyle(.black)
+                        .frame(width: center, height: center)
+                        .background(LinearGradient(colors: [.mint, .cyan], startPoint: .topLeading, endPoint: .bottomTrailing), in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.35)))
+                        .contentShape(Rectangle())
+                }.buttonStyle(LiquidPress(cornerRadius: center / 2))
+                arrow("右", "chevron.right", 22, edge, center)
+            }
+            arrow("下", "chevron.down", 20, size * 0.56, edge)
+        }
+        .background(Circle().fill(.white.opacity(0.035)))
+    }
+
+    private func arrow(_ title: String, _ icon: String, _ code: Int, _ w: CGFloat, _ h: CGFloat) -> some View {
+        Button { send(code, title) } label: {
+            Image(systemName: icon).font(.system(size: 25, weight: .semibold))
+                .frame(width: w, height: h)
+                .background(.white.opacity(0.105), in: RoundedRectangle(cornerRadius: min(w,h) * 0.39))
+                .contentShape(Rectangle())
+        }
+        .buttonRepeatBehavior(.enabled)
+        .accessibilityLabel(title)
+        .buttonStyle(LiquidPress(cornerRadius: min(w,h) * 0.39))
+    }
+}
+
+private struct ThumbTrackpad: View {
+    let send: (Int, String) -> Void
+    @GestureState private var offset = CGSize.zero
+    @State private var feedback = 0
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 36).fill(.white.opacity(0.08))
+            RoundedRectangle(cornerRadius: 36).stroke(.mint.opacity(0.25))
+            VStack(spacing: 12) {
+                Image(systemName: "hand.draw.fill").font(.largeTitle)
+                    .foregroundStyle(.mint)
+                    .offset(x: min(30, max(-30, offset.width * 0.35)),
+                            y: min(30, max(-30, offset.height * 0.35)))
+                Text("滑动方向 · 轻点确认").font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 0)
+            .updating($offset) { value, state, _ in state = value.translation }
+            .onEnded { value in
+                let x = value.translation.width, y = value.translation.height
+                if max(abs(x), abs(y)) < 10 { send(23, "确认") }
+                else if max(abs(x), abs(y)) < 22 { return }
+                else if abs(x) > abs(y) { send(x > 0 ? 22 : 21, x > 0 ? "右" : "左") }
+                else { send(y > 0 ? 20 : 19, y > 0 ? "下" : "上") }
+                feedback += 1
+            })
+        .sensoryFeedback(.selection, trigger: feedback)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("触控板")
+        .accessibilityAction { send(23, "确认") }
+        .accessibilityAction(named: Text("上")) { send(19, "上") }
+        .accessibilityAction(named: Text("下")) { send(20, "下") }
+        .accessibilityAction(named: Text("左")) { send(21, "左") }
+        .accessibilityAction(named: Text("右")) { send(22, "右") }
+    }
 }
