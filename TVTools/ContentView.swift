@@ -1,6 +1,38 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import Network
+import CryptoKit
+
+/// 文件下载（delegate 分块落盘，不占主线程，带真实进度与可取消任务）
+final class APKDownloader: NSObject, URLSessionDownloadDelegate {
+    private var continuation: CheckedContinuation<(URL, URLResponse), Error>?
+    private var task: URLSessionDownloadTask?
+    var onProgress: ((Int64, Int64) -> Void)?
+    func download(from url: URL) async throws -> (URL, URLResponse) {
+        try await withCheckedThrowingContinuation { cont in
+            continuation = cont
+            let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+            task = session.downloadTask(with: url)
+            task?.resume()
+        }
+    }
+    func cancel() { task?.cancel() }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        onProgress?(totalBytesWritten, totalBytesExpectedToWrite)
+    }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("dl-\(UUID().uuidString).apk")
+        do {
+            try FileManager.default.moveItem(at: location, to: dest)
+            continuation?.resume(returning: (dest, downloadTask.response ?? URLResponse()))
+        } catch { continuation?.resume(throwing: error) }
+        continuation = nil
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error { continuation?.resume(throwing: error); continuation = nil }
+    }
+}
 
 @MainActor
 final class LogStore: ObservableObject {
@@ -56,6 +88,10 @@ final class TVViewModel: ObservableObject {
     @Published var installPhase = ""
     @Published var progressSentBytes: Int64 = 0
     @Published var progressTotalBytes: Int64 = 0
+    @Published var installError = ""
+    private var installTask: Task<Void, Never>?
+    private var downloader: APKDownloader?
+    @Published var isDownloading = false
     private var progressGeneration = 0
     @Published var pushText = ""
     @Published var pushLink = ""
@@ -747,20 +783,19 @@ final class TVViewModel: ObservableObject {
         }
         loadPackages()
     }
+    /// 安装成功后的桌面核对：只读查询，不自动改默认桌面、不授权、不硬启动。
+    /// 默认桌面必须由用户在电视系统 UI 中本人确认，原厂桌面保留可恢复。
     func setupDesktop(package pkg: String) async {
-        appendLog("设置桌面 \(pkg) …")
-        let cmds = [
-            "pm grant \(pkg) android.permission.WRITE_SECURE_SETTINGS",
-            "appops set \(pkg) SYSTEM_ALERT_WINDOW allow",
-            "cmd package set-home-activity --user 0 \(pkg)/.MainActivity",
-            "am start -n \(pkg)/.MainActivity",
-            "input keyevent 3",
-        ]
-        for c in cmds {
-            let out = (try? await client.shell(c)) ?? ""
-            appendLog("$ \(c)\n\(out.isEmpty ? "(无输出)" : out)")
+        let path = (try? await client.shell("pm path \(pkg)")) ?? ""
+        let enabled = (try? await client.shell("pm list packages -e \(pkg)")) ?? ""
+        let homes = (try? await client.shell("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME")) ?? ""
+        let hasHome = homes.contains(pkg + "/")
+        appendLog("桌面核对 \(pkg)：已安装=\(path.contains("package:") ? "是" : "否")，已启用=\(enabled.contains(pkg) ? "是" : "否")，含 MAIN+HOME 入口=\(hasHome ? "是" : "未查到")")
+        if hasHome {
+            appendLog("请在电视系统设置/默认应用界面由你本人选择该桌面并确认；本工具不自动改默认桌面。原厂桌面保留，不要删除。")
+        } else {
+            appendLog("该包未查到 HOME 入口，不能当作桌面；普通 MainActivity 不等于 HOME。")
         }
-        appendLog("若按主页键仍回原桌面：在电视上打开新桌面，按提示开启桌面守护（无障碍）和通知使用权，或在系统设置里选它为默认桌面并点始终。原厂桌面先别删。")
         await loadDeviceInfo()
     }
     // 云端清单（原包同源接口，标注来源）
@@ -771,10 +806,17 @@ final class TVViewModel: ObservableObject {
         Task {
             do {
                 guard let url = URL(string: urlStr) else { throw URLError(.badURL) }
-                let (data, _) = try await URLSession.shared.data(from: url)
+                let (data, response) = try await URLSession.shared.data(from: url)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    throw NSError(domain: "TVTools", code: http.statusCode,
+                                  userInfo: [NSLocalizedDescriptionKey: "清单服务器返回 HTTP \(http.statusCode)"])
+                }
                 let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-                let apps = (obj?["apps"] as? [[String: Any]]) ?? []
-                catalog = apps.map { a in
+                guard let apps = obj?["apps"] as? [[String: Any]], !apps.isEmpty else {
+                    throw NSError(domain: "TVTools", code: -4,
+                                  userInfo: [NSLocalizedDescriptionKey: "清单为空或格式不对"])
+                }
+                catalog = apps.filter { !(($0["pkg"] as? String) ?? "").isEmpty && !(($0["apk"] as? String) ?? "").isEmpty }.map { a in
                     CatalogApp(name: a["name"] as? String ?? "?",
                                package: a["pkg"] as? String ?? "",
                                version: a["ver"] as? String ?? "",
@@ -782,25 +824,79 @@ final class TVViewModel: ObservableObject {
                                desc: a["desc"] as? String ?? "")
                 }
                 appendLog("\(title)共 \(catalog.count) 条")
-            } catch { appendLog("清单拉取失败: \(error.localizedDescription)") }
+            } catch {
+                installError = "清单拉取失败：\(error.localizedDescription)"
+                appendLog("清单拉取失败: \(error.localizedDescription)")
+            }
             isBusy = false
         }
     }
     func installCatalogApp(_ app: CatalogApp, setHome: Bool) {
+        guard !isBusy else { installError = "已有任务在进行，等它完成或先取消。"; return }
         isBusy = true
+        installError = ""
+        installPhase = "正在下载 \(app.name)…"
         appendLog("下载 \(app.name) …")
-        Task {
+        installTask = Task {
+            let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(app.package).apk")
             do {
                 guard let url = URL(string: app.url) else { throw URLError(.badURL) }
-                let (data, _) = try await URLSession.shared.data(from: url)
-                let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(app.package).apk")
-                try data.write(to: tempURL)
-                appendLog("下载完成 \(data.count / 1024)KB，推送到电视…")
+                let dl = APKDownloader(); downloader = dl; isDownloading = true
+                dl.onProgress = { [weak self] written, expected in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.progressSentBytes = written
+                        self.progressTotalBytes = expected > 0 ? expected : 0
+                        self.progress = expected > 0 ? Double(written) / Double(expected) : 0
+                        self.installPhase = expected > 0
+                            ? "正在下载 \(app.name)（已收 \(written / 1024)KB / 共 \(expected / 1024)KB）…"
+                            : "正在下载 \(app.name)（已收 \(written / 1024)KB）…"
+                    }
+                }
+                let (downloadedURL, response) = try await dl.download(from: url)
+                isDownloading = false; downloader = nil
+                defer { try? FileManager.default.removeItem(at: downloadedURL) }
+                if let http = response as? HTTPURLResponse {
+                    appendLog("下载响应 HTTP \(http.statusCode)，类型 \(http.mimeType ?? "未知")，预期长度 \(http.expectedContentLength)")
+                    guard (200..<300).contains(http.statusCode) else {
+                        throw NSError(domain: "TVTools", code: http.statusCode,
+                                      userInfo: [NSLocalizedDescriptionKey: "服务器返回 HTTP \(http.statusCode)，不是 APK 文件"])
+                    }
+                }
+                // 读文件与哈希在后台做，不堵主线程
+                let data = try await Task.detached(priority: .userInitiated) {
+                    try Data(contentsOf: downloadedURL)
+                }.value
+                if response.expectedContentLength > 0, Int64(data.count) != response.expectedContentLength {
+                    throw NSError(domain: "TVTools", code: -2,
+                                  userInfo: [NSLocalizedDescriptionKey: "下载不完整：收到 \(data.count) 字节，预期 \(response.expectedContentLength) 字节"])
+                }
+                guard data.count > 10_000, data.prefix(2) == Data([0x50, 0x4B]) else {
+                    throw NSError(domain: "TVTools", code: -3,
+                                  userInfo: [NSLocalizedDescriptionKey: "下载到的不是有效 APK（\(data.count) 字节，文件头不对），未向电视传输"])
+                }
+                let sha = await Task.detached(priority: .userInitiated) {
+                    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                }.value
+                try data.write(to: tempURL, options: .atomic)
+                appendLog("下载完成并校验：\(data.count) 字节，SHA-256 \(sha.prefix(16))…，开始传输到电视")
+                installPhase = "下载完成，准备传输…"
+                progress = 0; progressSentBytes = 0; progressTotalBytes = 0
                 try await pushAndInstall(tempURL: tempURL, remotePath: "/data/local/tmp/\(app.package).apk",
                                          setHomePackage: setHome ? app.package : nil,
                                          expectedPackage: app.package)
-            } catch { appendLog("云端安装失败: \(error.localizedDescription)\n下一步：\(failureAdvice(error))") }
+                try? FileManager.default.removeItem(at: tempURL)
+            } catch is CancellationError {
+                try? FileManager.default.removeItem(at: tempURL)
+                installError = "已取消。临时文件已清理，未向电视传输。"
+                appendLog("下载已取消，临时文件已清理")
+            } catch {
+                try? FileManager.default.removeItem(at: tempURL)
+                installError = "失败：\(error.localizedDescription)。\(failureAdvice(error))"
+                appendLog("云端安装失败: \(error.localizedDescription)\n下一步：\(failureAdvice(error))")
+            }
             isBusy = false; clearTransferProgress()
+            if installError.isEmpty { installPhase = "" }
         }
     }
     // MARK: v3.3 丰富化
@@ -890,8 +986,15 @@ final class TVViewModel: ObservableObject {
             isBusy = false
         }
     }
+    /// 去广告停用候选：只含明确标「可删」且非关键包；设置/安装器/原厂桌面/输入法等永不入选。
+    /// 停用可逆（应用页点启用恢复），执行前 UI 逐项列出并经用户确认；不承诺去掉所有广告。
     var batchCandidates: [String] {
-        packages.filter { PackageInfo.meta(for: $0).advice == "可删" && !disabledPackages.contains($0) }
+        let protected = ["settings", "packageinstaller", "launcher", "home", "inputmethod", "ime"]
+        return packages.filter { pkg in
+            PackageInfo.meta(for: pkg).advice == "可删"
+                && !disabledPackages.contains(pkg)
+                && !protected.contains(where: { pkg.lowercased().contains($0) })
+        }
     }
     func batchDisable() {
         let list = batchCandidates
@@ -914,7 +1017,6 @@ final class TVViewModel: ObservableObject {
         Task {
             let thirdParty = ["app.orchard.tv", "app.orchard.tv.lite"]
             for pkg in thirdParty where packages.contains(pkg) {
-                _ = try? await client.shell("settings put secure enabled_accessibility_services ''")
                 let out = (try? await client.shell("pm disable-user --user 0 \(pkg)")) ?? ""
                 appendLog("停用第三方桌面 \(pkg): \(out.isEmpty ? "(无输出)" : out)")
             }
@@ -948,12 +1050,62 @@ final class TVViewModel: ObservableObject {
         favorites.removeAll { $0 == c }
         UserDefaults.standard.set(favorites, forKey: "fav_cmds")
     }
+    /// 电视设置：只读解析标准 SETTINGS intent，解析到导出入口才启动；失败明确报错。
+    func openTVSettings() {
+        isBusy = true
+        Task {
+            let resolve = (try? await client.shell("cmd package resolve-activity --brief -a android.settings.SETTINGS")) ?? ""
+            appendLog("标准设置入口解析: \(resolve.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(无结果)" : resolve.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
+            let comp = resolve.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n").last.map(String.init) ?? ""
+            let cmd = comp.contains("/") ? "am start -n \(shellQuote(comp)) --user 0" : "am start -a android.settings.SETTINGS --user 0"
+            let out = (try? await client.shell(cmd)) ?? ""
+            appendLog("打开电视设置回复: \(out.isEmpty ? "(无输出)" : out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))")
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            let top = await topActivity()
+            appendLog("打开设置后前台: \(top.isEmpty ? "(查不到)" : top.prefix(160))")
+            if out.localizedCaseInsensitiveContains("error") || out.localizedCaseInsensitiveContains("exception") {
+                installError = "电视设置没打开：\(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))。请用遥控器在电视主页手动打开设置。"
+            }
+            isBusy = false
+        }
+    }
+    /// 主页键实测：只发 HOME 键，读 HOME 候选与前台，分开报告，不硬启动任何 Activity。
+    func homeKeyTest() {
+        Task {
+            let before = await topActivity()
+            let homes = (try? await client.shell("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME")) ?? ""
+            let resolved = (try? await client.shell("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME")) ?? ""
+            appendLog("主页键实测：按键前前台=\(before.isEmpty ? "(查不到)" : before.prefix(120))")
+            appendLog("HOME 候选: \(homes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(无)" : homes.trimmingCharacters(in: .whitespacesAndNewlines).prefix(300))")
+            appendLog("当前解析的默认桌面: \(resolved.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
+            do {
+                let out = try await client.shell("input keyevent 3")
+                appendLog("HOME 键已发送，电视回复: \(out.isEmpty ? "(无输出，按键通道无回执)" : out.prefix(120))")
+            } catch {
+                appendLog("HOME 键发送失败: \(error.localizedDescription)")
+                return
+            }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            let after = await topActivity()
+            appendLog("按键后实际前台桌面: \(after.isEmpty ? "(查不到)" : after.prefix(160))。若不是目标桌面，需在电视系统 UI 手动设默认，本工具不自动改。")
+        }
+    }
+    func cancelInstall() {
+        guard isDownloading else { installError = "已进入传输/安装阶段，不能中途取消；等电视返回结果。"; return }
+        downloader?.cancel()
+        installTask?.cancel()
+        installError = "已取消。临时文件已清理，未向电视传输。"
+        installPhase = ""
+        clearTransferProgress()
+        isBusy = false
+        appendLog("用户取消下载/安装，临时文件清理")
+    }
     func maintenance(_ kind: String) {
         switch kind {
         case "trim": shellLogged("pm trim-caches 1024M", label: "清理缓存")
         case "reboot": shellLogged("reboot", label: "重启电视")
         case "home": keyEvent(3, "主页")
-        case "settings": shellLogged("am start -a android.settings.SETTINGS", label: "打开设置")
+        case "settings": openTVSettings()
         default: break
         }
     }
@@ -1147,99 +1299,60 @@ struct GlassField: View {
     }
 }
 
-// MARK: - 液态玻璃标签栏（对标 iOS 26 原生：透明玻璃透镜罩住图标放大折射，
-// 长按药丸明显放大凸起、滑动跟手拉伸、松手回弹落位；iOS 18 用材质回退）
+// MARK: - 底部标签栏（固定尺寸背景 pill 移动；图标文字不缩放/不拉伸/无色散滤镜）
 struct LiquidTabBar: View {
     @Binding var tab: Int
     var onSelect: (Int) -> Void
     private let items = [("连接", "tv"), ("应用", "square.grid.2x2.fill"), ("桌面", "house.fill"),
                          ("遥控", "appletvremote.gen4.fill"), ("更多", "ellipsis")]
-    @State private var dragX: CGFloat? = nil
-    @State private var hover: Int? = nil
-    @State private var stretch: CGFloat = 1
-    @State private var pressed = false
-    @State private var sliding = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dragIndex: Int? = nil
     private let pad: CGFloat = 6
     private let barHeight: CGFloat = 62
 
     var body: some View {
         GeometryReader { geo in
-            let w = geo.size.width
-            let itemW = (w - pad * 2) / CGFloat(items.count)
-            let active = hover ?? tab
-            let pillBaseW = itemW - 2
-            // 长按明显放大：横向拉伸随速度，纵向凸起溢出栏高（原生透镜感）
-            let pillScaleX = stretch * (pressed ? 1.10 : 1)
-            let pillScaleY: CGFloat = pressed ? 1.38 : 1
-            let pillHalf = pillBaseW * pillScaleX / 2
-            let minCenter = pad + pillHalf - 4
-            let maxCenter = w - pad - pillHalf + 4
-            let pillCenter: CGFloat = {
-                let raw = dragX ?? (pad + itemW * (CGFloat(tab) + 0.5))
-                return min(max(raw, minCenter), max(minCenter, maxCenter))
-            }()
+            let itemW = (geo.size.width - pad * 2) / CGFloat(items.count)
+            let active = dragIndex ?? tab
             ZStack(alignment: .leading) {
-                // 图标层在下，透镜罩在上面放大折射
+                // 固定尺寸背景 pill，只移动位置
+                Capsule()
+                    .fill(Color.white.opacity(0.16))
+                    .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 0.8))
+                    .frame(width: itemW - 4, height: barHeight - pad * 2)
+                    .offset(x: pad + itemW * CGFloat(active) + 2)
+                    .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.85), value: active)
                 HStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.offset) { i, item in
-                        let center = pad + itemW * (CGFloat(i) + 0.5)
-                        // 离透镜越近放大越多，连续过渡（原生罩住放大感）
-                        let prox = max(0, 1 - abs(pillCenter - center) / itemW)
                         VStack(spacing: 2.5) {
                             Image(systemName: item.1).font(.system(size: 20, weight: .semibold))
                             Text(item.0).font(.system(size: 11, weight: active == i ? .semibold : .medium))
                         }
-                        .foregroundStyle(active == i ? .white : .white.opacity(0.55 + 0.3 * prox))
-                        .scaleEffect(1 + 0.22 * prox * (pressed ? 1 : 0.35))
+                        .foregroundStyle(active == i ? .white : .white.opacity(0.62))
                         .frame(width: itemW, height: barHeight)
                         .contentShape(Rectangle())
                     }
                 }
-                // 玻璃透镜药丸（透明，非实心色块）
-                lensPill
-                    .frame(width: pillBaseW, height: barHeight - pad * 2)
-                    .scaleEffect(x: pillScaleX, y: pillScaleY)
-                    .offset(x: pillCenter - pillBaseW / 2)
-                    .animation(dragX == nil
-                               ? .spring(response: 0.38, dampingFraction: 0.68)
-                               : .spring(response: 0.14, dampingFraction: 0.82),
-                               value: pillCenter)
-                    .animation(.spring(response: 0.28, dampingFraction: 0.62), value: stretch)
-                    .animation(.spring(response: 0.3, dampingFraction: 0.6), value: pressed)
-                    .allowsHitTesting(false)
             }
-            .frame(width: w, height: barHeight)
-            .modifier(TabBarGlass())
+            .frame(width: geo.size.width, height: barHeight)
+            .background(.ultraThinMaterial, in: Capsule())
+            .background(Color(red: 0.05, green: 0.06, blue: 0.12).opacity(0.55), in: Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
+            .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
             .contentShape(Capsule())
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        if !pressed {
-                            pressed = true
-                            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6)
-                        }
-                        if abs(value.translation.width) > 5 { sliding = true }
-                        guard sliding else { return }
                         let idx = index(at: value.location.x, itemW: itemW)
-                        if hover != nil, hover != idx {
+                        if dragIndex != nil, dragIndex != idx {
                             UISelectionFeedbackGenerator().selectionChanged()
                         }
-                        hover = idx
-                        dragX = value.location.x
-                        let speed = abs(value.velocity.width)
-                        stretch = 1.10 + min(speed / 2600, 0.22)
+                        dragIndex = idx
                     }
                     .onEnded { value in
-                        let landing = sliding ? value.predictedEndLocation.x : value.location.x
-                        let idx = index(at: landing, itemW: itemW)
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.66)) {
-                            tab = idx
-                            dragX = nil
-                            hover = nil
-                            stretch = 1
-                            pressed = false
-                            sliding = false
-                        }
+                        let idx = index(at: value.location.x, itemW: itemW)
+                        dragIndex = nil
+                        tab = idx
                         onSelect(idx)
                     }
             )
@@ -1248,65 +1361,8 @@ struct LiquidTabBar: View {
         .padding(.horizontal, 16).padding(.bottom, 8).padding(.top, 4)
     }
 
-    /// 透明玻璃透镜：折射高光 + 色散边缘（青/品红细边）+ 凸起阴影。
-    /// iOS 26 用真 glassEffect clear 透镜；iOS 18 用超薄材质模拟。
-    @ViewBuilder private var lensPill: some View {
-        let rim = AngularGradient(
-            colors: [.cyan.opacity(0.75), .white.opacity(0.9), .pink.opacity(0.65),
-                     .yellow.opacity(0.45), .cyan.opacity(0.75)],
-            center: .center)
-        if #available(iOS 26.0, *) {
-            Capsule()
-                .fill(.white.opacity(0.06))
-                .glassEffect(.clear.interactive(), in: Capsule())
-                .overlay(Capsule().stroke(rim, lineWidth: pressed ? 1.6 : 1.1))
-                .overlay(alignment: .top) {
-                    Capsule().fill(.white.opacity(pressed ? 0.5 : 0.32))
-                        .frame(height: 10).padding(.horizontal, 14).padding(.top, 2.5)
-                        .blur(radius: 2.5)
-                }
-                .shadow(color: .black.opacity(pressed ? 0.5 : 0.3),
-                        radius: pressed ? 16 : 8, y: pressed ? 8 : 4)
-        } else {
-            Capsule()
-                .fill(.ultraThinMaterial)
-                .overlay(Capsule().fill(
-                    LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.04), .white.opacity(0.14)],
-                                   startPoint: .top, endPoint: .bottom)))
-                .overlay(Capsule().stroke(rim, lineWidth: pressed ? 1.6 : 1.1))
-                .overlay(alignment: .top) {
-                    Capsule().fill(.white.opacity(pressed ? 0.5 : 0.32))
-                        .frame(height: 10).padding(.horizontal, 14).padding(.top, 2.5)
-                        .blur(radius: 2.5)
-                }
-                .shadow(color: .black.opacity(pressed ? 0.5 : 0.3),
-                        radius: pressed ? 16 : 8, y: pressed ? 8 : 4)
-        }
-    }
-
     private func index(at x: CGFloat, itemW: CGFloat) -> Int {
         min(max(Int((x - pad) / itemW), 0), items.count - 1)
-    }
-}
-
-struct TabBarGlass: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content
-                .glassEffect(.regular, in: Capsule())
-                .overlay(Capsule().stroke(
-                    LinearGradient(colors: [.white.opacity(0.4), .white.opacity(0.06)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8))
-                .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
-        } else {
-            content
-                .background(.ultraThinMaterial, in: Capsule())
-                .background(Color(red: 0.05, green: 0.06, blue: 0.12).opacity(0.6), in: Capsule())
-                .overlay(Capsule().stroke(
-                    LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.08)],
-                                   startPoint: .top, endPoint: .bottom), lineWidth: 0.8))
-                .shadow(color: .black.opacity(0.4), radius: 16, y: 7)
-        }
     }
 }
 
@@ -1389,7 +1445,7 @@ struct ContentView: View {
                 pendingCatalog = nil
             }
         } message: {
-            Text(pendingCatalog.map { "\($0.0.name) \($0.0.version)\n\($0.0.desc)\n来源：原工具云端清单，下载后推送电视安装。\($0.1 ? "装完自动设为桌面并启动。" : "")" } ?? "")
+            Text(pendingCatalog.map { "\($0.0.name) \($0.0.version)\n\($0.0.desc)\n来源：原工具云端清单，下载后推送电视安装。\($0.1 ? "装完核对桌面入口，默认桌面请在电视上手动确认。" : "")" } ?? "")
         }
     }
 
@@ -1561,7 +1617,7 @@ struct ContentView: View {
 
     var installProgressCard: some View {
         let pct = Int((min(max(vm.progress, 0), 1) * 100).rounded())
-        let transferring = vm.installPhase.hasPrefix("正在传输")
+        let transferring = vm.installPhase.hasPrefix("正在传输") || vm.installPhase.hasPrefix("正在下载")
         let showTransferProgress = vm.progressTotalBytes > 0 && (transferring || vm.progress >= 1)
         let detail: String = {
             if showTransferProgress {
@@ -1610,6 +1666,13 @@ struct ContentView: View {
                 Text("100% 仅表示文件已传完，不代表电视已安装成功")
                     .font(.caption2).foregroundStyle(.white.opacity(0.48))
             }
+            if !vm.installError.isEmpty {
+                Text(vm.installError).font(.caption).foregroundStyle(.orange)
+            }
+            if vm.isDownloading {
+                Button("取消下载") { vm.cancelInstall() }
+                    .font(.caption.weight(.semibold)).foregroundStyle(.red)
+            }
         }
         .padding(14)
         .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -1625,7 +1688,7 @@ struct ContentView: View {
                 Spacer()
             }
             .padding(.horizontal, 16).padding(.top, 4)
-            if !vm.installPhase.isEmpty { installProgressCard.padding(.horizontal, 16) }
+            if !vm.installPhase.isEmpty || !vm.installError.isEmpty { installProgressCard.padding(.horizontal, 16) }
             GlassField(placeholder: "搜索中文名 / 包名", text: $vm.searchText)
                 .padding(.horizontal, 16)
             if vm.packages.isEmpty {
@@ -1727,7 +1790,7 @@ struct ContentView: View {
                     channelChip("云端应用", "square.grid.2x2.fill", "apps", [.orange, .pink])
                     channelChip("游戏厅", "gamecontroller.fill", "gamehall", [.green, .teal])
                 }
-                if !vm.installPhase.isEmpty { installProgressCard }
+                if !vm.installPhase.isEmpty || !vm.installError.isEmpty { installProgressCard }
                 if vm.catalog.isEmpty {
                     emptyState(symbol: "cloud", title: "清单还没拉下来", desc: "点上方分类，从原工具云端拉取")
                         .frame(height: 220)
@@ -1738,7 +1801,7 @@ struct ContentView: View {
                     SectionHeader(title: "桌面维护", subtitle: "还原与实测")
                     HStack(spacing: 12) {
                         GhostButton(title: "查看桌面候选", symbol: "list.bullet.rectangle", disabled: !vm.isConnected) { vm.restoreAllDesktops() }
-                        GhostButton(title: "主页键实测", symbol: "house", disabled: !vm.isConnected) { vm.keyEvent(3, "主页") }
+                        GhostButton(title: "主页键实测", symbol: "house", disabled: !vm.isConnected) { vm.homeKeyTest() }
                     }
                     Text("一键还原思路：对原厂桌面包在应用页点启用/恢复，再设回默认。删错系统包找不到原包时只能刷官方固件。")
                         .font(.caption).foregroundStyle(.white.opacity(0.5))
@@ -2089,7 +2152,7 @@ struct ContentView: View {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 3.4.2 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 3.4.3 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }
