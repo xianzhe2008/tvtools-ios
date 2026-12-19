@@ -62,12 +62,13 @@ final class TVViewModel: ObservableObject {
     @Published var sendingSettings = false
     @Published var deniedInSession = false
     @Published var hasRequestedInstaller = false
+    var savedDigest: String?
     var savedLength: Int64 = 0
     var previousInstall: String?
     var deliveryHost: String?
     var deliveryBanner = ""
     var installSubmitted = false
-    var pendingDelivery: Bool { deliveryHost != nil && (savedPackage != nil || !savedPath.isEmpty || installSubmitted) }
+    var pendingDelivery: Bool { deliveryHost != nil && (!savedPath.isEmpty || installSubmitted) }
     var savedIsDesktop = false
     var scanTask: Task<Void, Never>?
     @Published var catalogTitle = ""

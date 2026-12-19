@@ -13,7 +13,7 @@ extension TVViewModel {
         installError = ""; receipt = ""; savedPath = ""; savedPackage = nil
         desktopNextStep = ""
         deliveryHost = nil; deliveryBanner = ""; installSubmitted = false
-        hasRequestedInstaller = false; savedLength = 0
+        hasRequestedInstaller = false; savedLength = 0; savedDigest = nil
         savedIsDesktop = false; previousInstall = nil
         if let file = shareAPK { try? FileManager.default.removeItem(at: file) }
         shareAPK = nil
@@ -46,7 +46,7 @@ extension TVViewModel {
     func handleDeliveryError(_ error: Error) async {
         syncConnection()
         appendLog("任务中断 · \(installPhase) · 已传 \(progressSentBytes)/\(progressTotalBytes) · \(error.localizedDescription)")
-        guard let host = deliveryHost, pendingDelivery, !client.isConnected, !Task.isCancelled else {
+        guard let host = deliveryHost, !client.isConnected, !Task.isCancelled else {
             installError = error.localizedDescription
             return
         }
@@ -136,11 +136,32 @@ extension TVViewModel {
         }
     }
 
-    /// 电视上文件大小（字节），查不到返回 -1。
-    func remoteFileSize(_ path: String) async -> Int64 {
-        let out = (try? await client.shell("stat -c %s \(shellQuote(path)) 2>/dev/null || wc -c < \(shellQuote(path))")) ?? ""
-        return Int64(out.trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
+    private func checkTransfer(_ path: String, length: Int64, canRelocate: Bool = false) async throws -> Bool {
+        installPhase = "传输已结束，正在核对电视上的 APK…"
+        receipt = "正在核对电视文件"
+        let result = await client.checkAPK(path, expected: length, digest: savedDigest)
+        try Task.checkCancellation()
+        guard let host = deliveryHost, client.connectedHost == host, client.deviceBanner == deliveryBanner else {
+            throw DeliveryError("电视连接发生变化，已停止安装。")
+        }
+        switch result {
+        case .verified:
+            appendLog("已核对 \(length) 字节，位置 \(path)")
+            receipt = "文件已核对，等待安装"
+            return true
+        case .differentLength(let size):
+            receipt = "电视文件大小不一致"
+            throw DeliveryError("电视 \(size) 字节，手机 \(length) 字节。已停止，请检查电视剩余空间。")
+        case .differentContent:
+            receipt = "电视文件内容不一致"
+            throw DeliveryError("回读的 APK 与手机上的 SHA-256 不符，已停止安装。")
+        case .unavailable:
+            if canRelocate { return false }
+            receipt = "无法核对电视文件"
+            throw DeliveryError("电视未提供可验证的文件信息，已停止。请查看诊断日志中的 STAT 和回读结果。")
+        }
     }
+
     func topActivity() async -> String {
         let out = (try? await client.shell("dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity|mResumedActivity' | head -2")) ?? ""
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -228,11 +249,11 @@ extension TVViewModel {
         return fallback
     }
 
-    private func presentInstaller() async throws {
-        guard !hasRequestedInstaller, savedLength > 0, savedPath.contains("/Download/"),
-              await remoteFileSize(savedPath) == savedLength else {
+    private func presentInstaller(justChecked: Bool = false) async throws {
+        guard !hasRequestedInstaller, savedLength > 0, savedPath.contains("/Download/") else {
             throw DeliveryError("未能复核电视上的 APK，未发出安装请求。")
         }
+        if !justChecked { _ = try await checkTransfer(savedPath, length: savedLength) }
         installPhase = "已传完，正在匹配电视系统安装器…"
         let args = await installerArguments()
         var action = "android.intent.action.VIEW"
@@ -290,7 +311,7 @@ extension TVViewModel {
         return true
     }
 
-    func pushAndInstall(tempURL: URL, setHomePackage: String?, expectedPackage: String? = nil, mode: DeliveryPolicy.Mode = .direct) async throws {
+    func pushAndInstall(tempURL: URL, setHomePackage: String?, expectedPackage: String? = nil, digest: String? = nil, mode: DeliveryPolicy.Mode = .direct) async throws {
         let pkg = expectedPackage ?? setHomePackage
         if let pkg, !AndroidIdentifier.validPackage(pkg) { throw DeliveryError("无效包名") }
         let total = Int64(try tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
@@ -307,7 +328,7 @@ extension TVViewModel {
         deliveryBanner = client.deviceBanner
         if mode == .direct || mode == .fileInstall || mode == .deploy { await detectInstallPolicy() }
         let fileFirst = feed?.fileFirstBrands.contains(brandKind) == true || DeliveryPolicy.preferFile(brand: brandKind, banner: deliveryBanner, sdk: sdkInt)
-        let route = DeliveryPolicy.route(mode, denied: deniedInSession, banner: deliveryBanner,
+        var route = DeliveryPolicy.route(mode, denied: deniedInSession, banner: deliveryBanner,
                                          sdk: sdkInt, preferSession: brandKind.contains("TCL"), preferFile: fileFirst)
         savedPackage = pkg
         savedIsDesktop = setHomePackage != nil
@@ -329,28 +350,46 @@ extension TVViewModel {
         } else if route == .stream {
             out = try await client.streamInstall(localURL: tempURL, progress: report)
         } else {
+            savedDigest = digest
+            if digest == nil && total <= 32 * 1_048_576 {
+                savedDigest = try await Task.detached {
+                    let bytes = try Data(contentsOf: tempURL, options: .mappedIfSafe)
+                    return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                }.value
+            }
             receipt = "尚未完成文件传输"
             guard let dir = await probeWritableDir(manual: route != .legacy) else {
                 throw DeliveryError("电视没有可用的安装目录，未发出安装请求。")
             }
-            let path = "\(dir)/\(pkg ?? "TVTools")-\(UUID().uuidString.prefix(6)).apk"
+            var path = "\(dir)/\(pkg ?? "TVTools")-\(UUID().uuidString.prefix(6)).apk"
             appendLog("开始文件传输 \(dir)，总计 \(total) 字节")
             try await client.pushFile(localURL: tempURL, remotePath: path, progress: report)
-            guard await remoteFileSize(path) == total else { throw DeliveryError("电视文件长度未确认，未发出安装请求。") }
-            guard client.connectedHost == host, client.deviceBanner == deliveryBanner else {
-                throw DeliveryError("电视连接发生变化，未请求安装。")
+            let canRelocate = mode == .deploy && route == .legacy && dir == "/data/local/tmp"
+            let checked = try await checkTransfer(path, length: total, canRelocate: canRelocate)
+            if !checked {
+                receipt = "临时目录无法核对"
+                guard let folder = await probeWritableDir(manual: true), client.connectedHost == host,
+                      client.deviceBanner == deliveryBanner else {
+                    throw DeliveryError("无法核对临时文件，也无法使用下载目录。未发出安装请求。")
+                }
+                appendLog("临时目录无法核对，改传 Download 一次，走电视确认安装")
+                let original = path
+                path = "\(folder)/\(pkg ?? "TVTools")-\(UUID().uuidString.prefix(8)).apk"
+                installPhase = "正在传输到电视下载目录…"
+                try await client.pushFile(localURL: tempURL, remotePath: path, progress: report)
+                _ = try await checkTransfer(path, length: total)
+                _ = try? await client.shellOnce("rm -f \(shellQuote(original))")
+                route = .confirm
             }
             savedPath = path
             savedLength = total
-            appendLog("已核对 \(total) 字节，位置 \(path)")
-            receipt = "文件已送达，尚未确认安装"
             switch route {
             case .save:
                 receipt = "仅传文件完成 · 未发起安装"
                 appendLog(receipt)
                 return
             case .confirm:
-                try await presentInstaller()
+                try await presentInstaller(justChecked: true)
                 return
             case .legacy:
                 installPhase = "文件已核对，等待电视安装 · 请看电视确认"
@@ -364,26 +403,25 @@ extension TVViewModel {
         if DeliveryPolicy.denied(out) {
             deniedInSession = true
             if mode == .deploy, client.connectedHost == host, client.deviceBanner == deliveryBanner {
+                installSubmitted = false
                 appendLog("电视明确禁用直接安装，仅切换到用户确认，不再提交静默安装")
                 if !savedPath.contains("/Download/") {
                     let original = savedPath
+                    savedPath = ""
                     guard let dir = await probeWritableDir(manual: true) else {
                         throw DeliveryError("电视禁用直接安装，且未找到可用的 Download 目录。")
                     }
                     let visible = "\(dir)/\(pkg ?? "TVTools")-\(UUID().uuidString.prefix(8)).apk"
                     installPhase = "系统要求电视确认，正在准备可见文件…"
                     try await client.pushFile(localURL: tempURL, remotePath: visible, progress: report)
-                    guard await remoteFileSize(visible) == total, client.connectedHost == host,
-                          client.deviceBanner == deliveryBanner else {
-                        throw DeliveryError("未确认电视可见文件，未打开安装器。")
-                    }
+                    _ = try await checkTransfer(visible, length: total)
                     savedPath = visible
                     savedLength = total
                     if original.hasPrefix("/data/local/tmp/") {
                         _ = try? await client.shellOnce("rm -f \(shellQuote(original))")
                     }
                 }
-                try await presentInstaller()
+                try await presentInstaller(justChecked: true)
                 return
             }
             receipt = "系统拒绝直接安装 · 已停止"
@@ -570,7 +608,7 @@ extension TVViewModel {
                 } else {
                     defer { try? FileManager.default.removeItem(at: tempURL) }
                     try await pushAndInstall(tempURL: tempURL, setHomePackage: setHome ? app.package : nil,
-                                             expectedPackage: app.package, mode: mode)
+                                             expectedPackage: app.package, digest: hash, mode: mode)
                 }
             } catch let error where error is CancellationError || Task.isCancelled {
                 try? FileManager.default.removeItem(at: tempURL)

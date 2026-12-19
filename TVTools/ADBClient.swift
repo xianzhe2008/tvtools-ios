@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import CryptoKit
 
 enum ADBError: Error, LocalizedError {
     case notConnected
@@ -564,7 +565,10 @@ final class ADBClient {
         }
         let text = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.isEmpty { log("exec 推送电视输出: \(text)") }
-        try await verifyRemoteSize(remotePath: remotePath, expected: data.count, channel: "exec")
+        // A known short exec write can still fall back to base64.
+        if let size = Self.byteCount(try await shellRaw("wc -c < \(shellQuoted(remotePath))")), size != data.count {
+            throw ADBError.syncFailed("exec 写入长度不一致")
+        }
     }
 
     /// 兜底二：base64 分片经 shell 追加写入，再在电视上解码。最慢但最稳。
@@ -595,16 +599,98 @@ final class ADBClient {
             throw ADBError.syncFailed("电视上 base64 解码失败: \(out.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
         progress(Int64(data.count), Int64(data.count))
-        try await verifyRemoteSize(remotePath: remotePath, expected: data.count, channel: "base64")
     }
 
-    /// 推送后校验电视上文件大小与本地一致，不一致明确报错卡在哪。
-    private func verifyRemoteSize(remotePath: String, expected: Int, channel: String) async throws {
-        let out = try await shellRaw("wc -c < \(shellQuoted(remotePath))")
-        let size = Int(out.trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
-        log("\(channel) 通道校验：电视文件 \(size) 字节，本地 \(expected) 字节")
-        guard size == expected else {
-            throw ADBError.syncFailed("\(channel) 推送后大小不一致（电视\(size)/本地\(expected)字节），文件可能不完整")
+    enum FileCheck: Equatable {
+        case verified
+        case differentLength(Int64)
+        case differentContent
+        case unavailable
+    }
+
+    // Android sync STAT v1 has a fixed 16-byte little-endian reply, even
+    // when a device also advertises stat_v2. WRTE boundaries are arbitrary.
+    private func syncSize(_ path: String) async throws -> Int64? {
+        let (localID, remoteID) = try await openStream(service: "sync:", step: "读取电视文件信息")
+        var request = Data("STAT".utf8)
+        var count = UInt32(path.utf8.count).littleEndian
+        withUnsafeBytes(of: &count) { request.append(contentsOf: $0) }
+        request.append(contentsOf: path.utf8)
+        try await sendMessage(command: ADBCommand.wrte, arg0: localID, arg1: remoteID, payload: request)
+        var reply = Data()
+        while reply.count < 16 {
+            let msg = try await readMessage(timeout: 8, step: "等待电视 STAT")
+            if msg.command == ADBCommand.wrte {
+                try await sendMessage(command: ADBCommand.okay, arg0: msg.arg1, arg1: msg.arg0, payload: Data())
+            }
+            guard msg.arg1 == localID else { continue }
+            if msg.command == ADBCommand.okay { continue }
+            guard msg.command == ADBCommand.wrte, !msg.payload.isEmpty else { break }
+            reply.append(msg.payload)
+            if reply.count >= 4 && !reply.starts(with: "STAT".utf8) { break }
+        }
+        try? await sendMessage(command: ADBCommand.clse, arg0: localID, arg1: remoteID, payload: Data())
+        guard reply.count == 16, reply.starts(with: "STAT".utf8) else { return nil }
+        func word(_ offset: Int) -> UInt32 {
+            reply.dropFirst(offset).prefix(4).reversed().reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        }
+        guard word(4) & 0xf000 == 0x8000 else { return nil }
+        return Int64(word(8))
+    }
+
+    static func byteCount(_ text: String) -> Int64? {
+        let plain = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !plain.isEmpty, plain.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return Int64(plain)
+    }
+
+    // Only read-only operations may be retried here. Neither a successful
+    // SEND nor an empty shell response is proof that an APK is ready.
+    func checkAPK(_ path: String, expected: Int64, digest: String?) async -> FileCheck {
+        await opMutex.acquire()
+        defer { opMutex.release() }
+        guard expected > 0, expected <= 512 * 1_048_576 else { return .unavailable }
+        let quoted = shellQuoted(path)
+        for attempt in 0...1 {
+            if Task.isCancelled { return .unavailable }
+            if attempt == 1 { try? await Task.sleep(nanoseconds: 350_000_000) }
+            var actual: Int64?
+            do {
+                try await ensureConnected()
+                actual = try await syncSize(path)
+                log("STAT \(path) · \(actual.map { String($0) } ?? "无有效长度") / \(expected)")
+            } catch { log("STAT 读取失败 \(error.localizedDescription.prefix(120))") }
+            if actual == nil {
+                for cmd in ["stat -c %s \(quoted)", "wc -c < \(quoted)"] {
+                    do {
+                        let out = try await shellWithReconnect(cmd)
+                        actual = Self.byteCount(out)
+                        log("\(cmd.prefix(4)) 核对 \(String(reflecting: String(out.prefix(96))))")
+                        if actual != nil { break }
+                    } catch { log("长度查询失败 \(error.localizedDescription.prefix(120))") }
+                }
+            }
+            if let actual {
+                if actual == expected { return .verified }
+                if attempt == 1 { return .differentLength(actual) }
+            }
+        }
+        guard !Task.isCancelled, expected <= 32 * 1_048_576, let digest, digest.count == 64 else {
+            return .unavailable
+        }
+        log("电视未返回可用长度，回读 APK 核对 SHA-256")
+        do {
+            let bytes = try await pullFileWithReconnect(remotePath: path)
+            // exec:cat may return an error message or a partial stream.
+            guard bytes.count == expected else {
+                log("只回读到 \(bytes.count)/\(expected) 字节，未能验证")
+                return .unavailable
+            }
+            let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            return digest == hash ? .verified : .differentContent
+        } catch {
+            log("回读失败 \(error.localizedDescription.prefix(120))")
+            return .unavailable
         }
     }
 
