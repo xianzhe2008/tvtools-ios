@@ -15,10 +15,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Sync final ContentView source
-        run: |
-          curl -fsSL https://aka.doubaocdn.com/s/BpRn2EEggV -o TVTools/ContentView.swift
-          echo '2ca78080a74156a779e45419817e65670ab34eff03aa4b3d9047659ad19e9b76  TVTools/ContentView.swift' | sha256sum -c -
 
       - name: Install XcodeGen
         run: |
@@ -26,6 +22,7 @@ jobs:
           unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-dist
           sudo cp /tmp/xcodegen-dist/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
           xcodegen --version
+
 
       - name: Generate Xcode project
         run: xcodegen generate
@@ -68,13 +65,7 @@ jobs:
         run: |
           gh release create "build-${{ github.run_number }}" TVTools-unsigned.ipa \
             --title "TV桌面工具 iOS版 最新版" \
-            --notes "点 Assets 里的 TVTools-unsigned.ipa 下载，或打开 https://xianzhe2008.github.io/tv/ 直接下载。未签名 IPA，用全能签 / SideStore 签名安装，部署目标 iOS 18.0。开发者：贤哲"
-          # 只保留最新 Release；删除旧版本资产，避免手机端下载到过期包。
-          gh release list --limit 100 --json tagName --jq '.[].tagName' | while read -r tag; do
-            [ -z "$tag" ] && continue
-            [ "$tag" = "build-${{ github.run_number }}" ] && continue
-            gh release delete "$tag" --yes || true
-          done
+            --notes "点 Assets 里的 TVTools-unsigned.ipa 下载，或打开 https://xianzhe2008.github.io/tv/ 直接下载。未签名 IPA，用全能签 / SideStore 签名安装，iOS 18 以上。开发者：贤哲"
 
   simtest:
     runs-on: macos-26-intel
@@ -82,10 +73,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      - name: Sync final ContentView source
-        run: |
-          curl -fsSL https://aka.doubaocdn.com/s/BpRn2EEggV -o TVTools/ContentView.swift
-          echo '2ca78080a74156a779e45419817e65670ab34eff03aa4b3d9047659ad19e9b76  TVTools/ContentView.swift' | sha256sum -c -
       - name: Install XcodeGen
         run: |
           curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
