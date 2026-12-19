@@ -18,6 +18,8 @@ struct ContentView: View {
     @State var showCloud = false
     @State var showInstallLog = false
     @State var showLaunch = true
+    @State var showingAuthorNotice = false
+    @AppStorage("tvtools.lastAuthorNoticeVersion") private var seenAuthorVersion = ""
     @Environment(\.accessibilityReduceMotion) var reduceMotion
 
     private var pages: some View {
@@ -64,6 +66,19 @@ struct ContentView: View {
                     .font(.system(size: 16, weight: .semibold))
             }
         }
+    }
+
+    private var launchAndFiles: some View {
+        shell
+        .onChange(of: showLaunch) { _, visible in
+            if !visible && seenAuthorVersion != AuthorNotice.version { showingAuthorNotice = true }
+        }
+        .sheet(isPresented: $showingAuthorNotice) {
+            AuthorNotice {
+                seenAuthorVersion = AuthorNotice.version
+                showingAuthorNotice = false
+            }
+        }
         .fullScreenCover(isPresented: $showingAppreciation) { AppreciationView() }
         .sensoryFeedback(.selection, trigger: tab)
         .fileImporter(isPresented: $showingFilePicker, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
@@ -72,7 +87,7 @@ struct ContentView: View {
     }
 
     private var localInstall: some View {
-        shell
+        launchAndFiles
         .alert("本地 APK", isPresented: Binding(get: { localAPK != nil }, set: { if !$0 { localAPK = nil } }), presenting: localAPK) { url in
             if !vm.deniedInSession {
                 Button("直接安装到电视") { vm.installAPK(url: url, mode: .direct) }

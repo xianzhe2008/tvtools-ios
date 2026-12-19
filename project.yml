@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "4.2.2"
-    CURRENT_PROJECT_VERSION: "28"
+    MARKETING_VERSION: "4.3.0"
+    CURRENT_PROJECT_VERSION: "29"
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
 targets:
@@ -21,6 +21,7 @@ targets:
       path: TVTools/Info.plist
       properties:
         CFBundleDisplayName: TV桌面工具
+        NSHumanReadableCopyright: "© 2026 贤哲 · 原创内容保留所有权利"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchStoryboardName: ""
