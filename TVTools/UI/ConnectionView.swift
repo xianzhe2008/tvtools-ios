@@ -168,6 +168,8 @@ extension ContentView {
                 if !vm.savedPath.isEmpty {
                     Text(vm.savedPath).font(.caption.monospaced()).textSelection(.enabled)
                     if vm.savedPath.contains("/Download/") {
+                        Button("打开电视下载管理器") { vm.openDownloads() }
+                            .buttonStyle(.bordered).disabled(!vm.isConnected || vm.isBusy)
                         if !vm.hasRequestedInstaller {
                             Button("在电视上确认安装") { vm.requestSavedInstall() }
                                 .buttonStyle(.borderedProminent).disabled(!vm.isConnected || vm.isBusy)
@@ -177,9 +179,9 @@ extension ContentView {
                         }
                     }
                 }
-                if vm.savedPackage != nil || !vm.savedPath.isEmpty {
-                    Button("检查安装结果") { vm.checkDelivery() }
-                        .buttonStyle(.bordered).disabled(!vm.isConnected || vm.isBusy)
+                if vm.pendingDelivery {
+                    Button(vm.isConnected ? "检查安装结果" : "重连原电视并检查结果") { vm.checkDelivery() }
+                        .buttonStyle(.bordered).disabled(vm.isBusy)
                 }
             }
             if !vm.installError.isEmpty { Text(vm.installError).font(.caption).foregroundStyle(.orange) }

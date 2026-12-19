@@ -147,19 +147,36 @@ extension TVViewModel {
     }
 
     func checkDelivery() {
-        guard isConnected, !isBusy else { return }
+        guard !isBusy, pendingDelivery, let host = deliveryHost else { return }
+        guard client.isConnected else { connect(to: host); return }
         isBusy = true
         Task {
             defer { isBusy = false }
-            do {
-                if let pkg = savedPackage, await verifyChange(pkg) { return }
-                try await refreshPackages()
-                await inspectDesktops()
-                if let pkg = savedPackage {
-                    receipt = packages.contains(pkg) ? "应用已存在，未确认本次更新" : "暂未查到目标应用 · 请在电视确认安装"
-                } else { receipt = "已刷新应用与桌面，请核对应用列表" }
-                appendLog(receipt)
-            } catch { receipt = "查询未完成，请检查连接后重试" }
+            await readDeliveryResult()
+        }
+    }
+
+    func readDeliveryResult() async {
+        guard let host = deliveryHost, host == client.connectedHost, deliveryBanner == client.deviceBanner else {
+            receipt = "电视连接已变化，请重新核对设备"
+            return
+        }
+        installPhase = "正在查询应用和主页入口…"
+        defer { installPhase = ""; syncConnection() }
+        do {
+            if let pkg = savedPackage, await verifyChange(pkg) { return }
+            try await refreshPackages()
+            await inspectDesktops()
+            guard client.isConnected else { throw ADBError.notConnected }
+            if let pkg = savedPackage {
+                receipt = packages.contains(pkg) ? "应用已存在，未确认本次更新" :
+                    (installSubmitted ? "未查到目标应用，请查看电视是否等待确认" : "未查到目标应用，尚未发出安装请求")
+            } else { receipt = "已刷新应用与桌面，请核对应用列表" }
+            if installError.hasPrefix("连接中断") { installError = "" }
+            appendLog(receipt)
+        } catch {
+            receipt = "暂时无法查询，请重新连接这台电视"
+            appendLog("安装复核失败 \(error.localizedDescription)")
         }
     }
 }

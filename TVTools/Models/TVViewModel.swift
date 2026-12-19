@@ -54,6 +54,10 @@ final class TVViewModel: ObservableObject {
     @Published var hasRequestedInstaller = false
     var savedLength: Int64 = 0
     var previousInstall: String?
+    var deliveryHost: String?
+    var deliveryBanner = ""
+    var installSubmitted = false
+    var pendingDelivery: Bool { deliveryHost != nil && (savedPackage != nil || !savedPath.isEmpty || installSubmitted) }
     var savedIsDesktop = false
     var scanTask: Task<Void, Never>?
     @Published var catalogTitle = ""
@@ -118,14 +122,8 @@ final class TVViewModel: ObservableObject {
         client.setStateHandler { [weak self] connected in
             Task { @MainActor in
                 guard let self else { return }
-                if connected {
-                    self.isConnected = true
-                    self.status = "已连接 \(self.ipAddress):5555"
-                } else {
-                    self.isConnected = false
-                    self.desktopReport = nil
-                    if !self.isBusy { self.status = "连接已断开，请重新连接" }
-                }
+                guard connected == self.client.isConnected else { return }
+                self.syncConnection()
             }
         }
         CrashLog.write("TVViewModel init 完成")
@@ -166,14 +164,28 @@ final class TVViewModel: ObservableObject {
         }
     }
 
+    func syncConnection() {
+        if let host = client.connectedHost {
+            isConnected = true
+            status = "已连接 \(host):5555"
+        } else {
+            isConnected = false
+            desktopReport = nil
+            pendingKeys = []
+            if status.hasPrefix("已连接") { status = "连接已断开，请重新连接" }
+        }
+    }
+
     func connect(to hostInput: String? = nil) {
         CrashLog.write("点连接按钮 hostInput=\(hostInput ?? "(手动IP)") ip框=\(ipAddress) isBusy=\(isBusy)")
         guard !isBusy, !keyDraining, !sendingSettings else { appendLog("正在连接中，别重复点，等日志出结果"); return }
         let host = (hostInput ?? ipAddress).trimmingCharacters(in: .whitespaces)
         guard !host.isEmpty else { appendLog("先填电视 IP，或点扫描找电视"); return }
         stopScan()
-        receipt = ""; savedPath = ""; savedPackage = nil
-        deniedInSession = false; settingsNote = ""; installError = ""
+        let resumeDelivery = pendingDelivery && deliveryHost == host
+        if !resumeDelivery { resetDelivery(); deniedInSession = false }
+        settingsNote = ""
+        isConnected = false
         ipAddress = host
         UserDefaults.standard.set(host, forKey: "tv_ip")
         // 切电视清旧状态：上一台的应用列表/可写目录/SDK 不能串到新电视上
@@ -189,12 +201,19 @@ final class TVViewModel: ObservableObject {
             do {
                 try await client.connect(host: host)
                 CrashLog.write("client.connect 返回成功，准备更新 UI 已连接状态")
-                isConnected = true
-                status = "已连接 \(host):5555"
+                syncConnection()
+                guard isConnected else { throw ADBError.notConnected }
+                if resumeDelivery && client.deviceBanner != deliveryBanner {
+                    resetDelivery()
+                    deniedInSession = false
+                    appendLog("电视标识变化，已清除旧安装记录")
+                }
                 appendLog("连接成功 \(client.deviceBanner)")
                 CrashLog.write("UI 已更新为已连接，0.5秒后拉取设备信息")
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 await loadDeviceInfo()
+                if pendingDelivery && client.isConnected { await readDeliveryResult() }
+                syncConnection()
                 CrashLog.write("设备信息加载完成")
             } catch {
                 isConnected = false; status = "连接失败"
@@ -205,7 +224,7 @@ final class TVViewModel: ObservableObject {
     }
     func disconnect() {
         guard !isBusy, !keyDraining, !sendingSettings else { appendLog("请等当前操作完成再断开"); return }
-        client.disconnect(); isConnected = false; status = "未连接"
+        client.disconnect(); resetDelivery(); isConnected = false; status = "未连接"
         aerialVersion = ""; desktopReport = nil; desktopStatus = ""; pendingKeys = []
         appendLog("已断开。用完记得在电视上关网络调试。")
     }
@@ -227,7 +246,7 @@ final class TVViewModel: ObservableObject {
         // （逐条 getprop 在 TCL 老固件上输出串位，存储栏曾显示成构建指纹）
         if let all = try? await client.shell("getprop") {
             var dict: [String: String] = [:]
-            for line in all.split(separator: "\n") {
+            for line in DesktopParser.lines(all) {
                 // 格式: [ro.product.brand]: [TCL]
                 let parts = line.split(separator: ":", maxSplits: 1)
                 guard parts.count == 2 else { continue }
@@ -260,7 +279,7 @@ final class TVViewModel: ObservableObject {
     /// 品牌归类：覆盖国内主流安卓电视，装机/命令策略与提示按品牌给。
     static func brandKind(brand: String, manufacturer: String, model: String) -> String {
         let t = (brand + " " + manufacturer + " " + model).lowercased()
-        if t.contains("xiaomi") || t.contains("redmi") || t.contains("mitv") { return "小米/Redmi" }
+        if t.contains("xiaomi") || t.contains("redmi") || t.contains("mitv") || t.contains("小米") || t.contains("红米") { return "小米/Redmi" }
         if t.contains("tcl") || t.contains("thunderbird") || t.contains("雷鸟") { return "TCL/雷鸟" }
         if t.contains("hisense") || t.contains("vidda") || t.contains("海信") { return "海信/Vidda" }
         if t.contains("skyworth") || t.contains("coocaa") || t.contains("创维") || t.contains("酷开") { return "创维/酷开" }
@@ -275,7 +294,7 @@ final class TVViewModel: ObservableObject {
     }
     static func brandTip(_ kind: String) -> String {
         switch kind {
-        case "小米/Redmi": return "装应用时电视可能弹 USB 安装确认，遥控器点继续；原厂桌面千万别删。"
+        case "小米/Redmi": return "先传输并校验 APK，再请求安装。请留意电视上的确认框，保留原厂桌面。"
         case "TCL/雷鸟": return "若电视提示系统禁止安装，通常可在主页→设置→设备偏好设置→安全性和限制→未知来源中手动检查；TCL 各型号固件菜单可能不同。只使用电视界面授权，应用不会改系统开关。"
         case "海信/Vidda": return "若安装被拦，去电视设置里开未知来源/开发者选项再试。"
         case "创维/酷开": return "酷开系统装第三方桌面后，记得在设置里把默认桌面切过去并选始终。"

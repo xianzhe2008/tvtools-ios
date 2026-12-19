@@ -142,18 +142,29 @@ enum RemoteGesture {
 }
 
 enum DeliveryPolicy {
+    static func frameLimit(_ advertised: UInt32) -> Int {
+        // We negotiate legacy ADB 1.0. Never exceed the peer's advertised limit.
+        min(4096, advertised == 0 ? 4096 : Int(advertised))
+    }
+
+    static func preferFile(brand: String, banner: String, sdk: Int) -> Bool {
+        let identity = (brand + " " + banner).lowercased()
+        return sdk <= 0 || ["小米", "红米", "xiaomi", "redmi", "mitv"].contains { identity.contains($0) }
+    }
+
     static func denied(_ reply: String) -> Bool {
         let value = reply.lowercased()
         return value.contains("install apk has be disabled from pm by system default") ||
             value.range(of: #"install_switch_flag\s*[:=]\s*0\b"#, options: .regularExpression) != nil
     }
 
-    enum Mode { case direct, confirm, save }
+    enum Mode { case direct, fileInstall, confirm, save }
     enum Route: Equatable { case session, stream, legacy, confirm, save }
 
-    static func route(_ mode: Mode, denied: Bool, banner: String, sdk: Int, preferSession: Bool = false) -> Route {
+    static func route(_ mode: Mode, denied: Bool, banner: String, sdk: Int, preferSession: Bool = false, preferFile: Bool = false) -> Route {
         if mode == .save { return .save }
         if mode == .confirm || denied { return .confirm }
+        if mode == .fileInstall || preferFile { return .legacy }
         let fields = banner.replacingOccurrences(of: "\0", with: "").components(separatedBy: ";")
         let cmd = fields.contains { field in
             let part = field.components(separatedBy: "features=")

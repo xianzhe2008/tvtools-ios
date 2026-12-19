@@ -147,6 +147,7 @@ final class ADBClient {
     private static let maxBuffer = 16 * 1_048_576
 
     var isConnected: Bool { locked { connectedFlag } }
+    var connectedHost: String? { locked { connectedFlag ? lastHost : nil } }
     var deviceBanner: String { locked { banner } }
 
     /// App 内日志回调（连接每一步都报，方便用户截图定位卡在哪）。
@@ -171,7 +172,7 @@ final class ADBClient {
         guard let host = locked({ lastHost }) else { throw ADBError.notConnected }
         let port = locked { lastPort }
         log("连接已断开，自动重连 \(host):\(port)…")
-        try await connect(host: host, port: port)
+        try await establish(host: host, port: port)
     }
 
     private func isRetryable(_ error: Error) -> Bool {
@@ -195,6 +196,12 @@ final class ADBClient {
     // MARK: - 连接与认证
 
     func connect(host: String, port: UInt16 = 5555) async throws {
+        await opMutex.acquire()
+        defer { opMutex.release() }
+        try await establish(host: host, port: port)
+    }
+
+    private func establish(host: String, port: UInt16) async throws {
         disconnect(clearTarget: false)
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw ADBError.connectionFailed("端口不合法: \(port)")
@@ -239,13 +246,16 @@ final class ADBClient {
                 switch msg.command {
                 case ADBCommand.cnxn:
                     let text = String(decoding: msg.payload, as: UTF8.self)
-                    locked {
+                    let accepted = locked { () -> Bool in
+                        guard generation == gen, connection === conn else { return false }
                         banner = text
-                        installChunk = max(1, min(16384, Int(msg.arg1)))
+                        installChunk = DeliveryPolicy.frameLimit(msg.arg1)
                         connectedFlag = true
                         lastHost = trimmed
                         lastPort = port
+                        return true
                     }
+                    guard accepted else { throw ADBError.notConnected }
                     notifyState(true)
                     log("连接成功，电视标识: \(text.isEmpty ? "(空)" : text)")
                     return
@@ -311,7 +321,14 @@ final class ADBClient {
     }
 
     func disconnect(clearTarget: Bool = true) {
-        let (conn, pending): (NWConnection?, Waiter?) = locked {
+        endConnection(clearTarget: clearTarget, error: ADBError.notConnected)
+    }
+
+    // Invalidate exactly one transport. A late send/receive must not kill its successor.
+    private func endConnection(_ expected: NWConnection? = nil, clearTarget: Bool = false, error: Error) {
+        let (conn, pending, wasOnline): (NWConnection?, Waiter?, Bool) = locked {
+            if let expected, connection !== expected { return (nil, nil, false) }
+            let online = connectedFlag
             generation += 1
             let c = connection
             connection = nil
@@ -322,11 +339,11 @@ final class ADBClient {
             buffer = Data()
             let w = waiter
             waiter = nil
-            return (c, w)
+            return (c, w, online)
         }
         conn?.cancel()
-        pending?.continuation.resume(throwing: ADBError.notConnected)
-        if clearTarget { notifyState(false) }
+        if wasOnline { notifyState(false) }
+        pending?.continuation.resume(throwing: error)
     }
 
     private func allocateLocalID() -> UInt32 {
@@ -346,11 +363,11 @@ final class ADBClient {
         return try await shellWithReconnect(command)
     }
     /// A lost reply must never replay a foreground action or installation.
-    func shellOnce(_ command: String) async throws -> String {
+    func shellOnce(_ command: String, timeout: TimeInterval = 30) async throws -> String {
         await opMutex.acquire()
         defer { opMutex.release() }
         try await ensureConnected()
-        return try await shellRaw(command)
+        return try await shellRaw(command, timeout: timeout)
     }
 
     private func shellWithReconnect(_ command: String) async throws -> String {
@@ -490,7 +507,7 @@ final class ADBClient {
             service: "exec:cat > \(shellQuoted(remotePath))", step: "exec 推送等电视接受")
         log("exec 通道已打开，流式写入中…")
         var output = Data()
-        let chunkSize = 16 * 1024
+        let chunkSize = locked { installChunk }
         var offset = 0
         while offset < data.count {
             let end = min(offset + chunkSize, data.count)
@@ -556,7 +573,9 @@ final class ADBClient {
         log("base64 通道：分片经 shell 写入（文件较大时会慢一些）…")
         _ = try await shellRaw("rm -f \(shellQuoted(b64Path)) \(shellQuoted(remotePath))")
         let encoded = data.base64EncodedString()
-        let chunkChars = 12_000
+        let overhead = "shell:printf %s '' >> \(shellQuoted(b64Path))".utf8.count + 1
+        let chunkChars = ((locked { installChunk } - overhead) / 4) * 4
+        guard chunkChars > 0 else { throw ADBError.syncFailed("电视协商的传输长度不足") }
         var index = encoded.startIndex
         var sent = 0
         while index < encoded.endIndex {
@@ -604,27 +623,30 @@ final class ADBClient {
             packet.append(body)
             return packet
         }
-        // 待发 sync 包序列：SEND + DATA... + DONE，逐个生成逐个发
-        var packets: [Data] = [syncPacket("SEND", Data("\(remotePath),33206".utf8))]
+        // The 64 KiB SYNC payload is a byte stream. ADB WRTE has a separate,
+        // negotiated length limit, including the eight bytes of SYNC framing.
+        let frameSize = locked { installChunk }
         let chunkSize = 64 * 1024
-        var offset = 0
-        while offset < data.count {
-            let end = min(offset + chunkSize, data.count)
-            packets.append(syncPacket("DATA", data.subdata(in: offset..<end)))
-            offset = end
-        }
-        var donePacket = Data("DONE".utf8)
-        var mtime = UInt32(Date().timeIntervalSince1970).littleEndian
-        withUnsafeBytes(of: &mtime) { donePacket.append(contentsOf: $0) }
-        packets.append(donePacket)
-
+        let chunks = (data.count + chunkSize - 1) / chunkSize
         var fileBytesSent: Int64 = 0
-        for packet in packets {
+        for index in 0...(chunks + 1) {
+            let packet: Data
+            if index == 0 {
+                packet = syncPacket("SEND", Data("\(remotePath),33188".utf8))
+            } else if index <= chunks {
+                let start = (index - 1) * chunkSize
+                packet = syncPacket("DATA", data.subdata(in: start..<min(start + chunkSize, data.count)))
+            } else {
+                var done = Data("DONE".utf8)
+                var mtime = UInt32(Date().timeIntervalSince1970).littleEndian
+                withUnsafeBytes(of: &mtime) { done.append(contentsOf: $0) }
+                packet = done
+            }
             let isDataPacket = packet.count >= 8 && String(decoding: packet.prefix(4), as: UTF8.self) == "DATA"
             var sent = 0
             while sent < packet.count {
                 let start = sent
-                let end = min(sent + 16 * 1024, packet.count)
+                let end = min(sent + frameSize, packet.count)
                 try await sendMessage(command: ADBCommand.wrte, arg0: localID, arg1: remoteID,
                                       payload: packet.subdata(in: start..<end))
                 sent = end
@@ -1055,7 +1077,9 @@ final class ADBClient {
             conn.send(content: packet, completion: .contentProcessed { error in
                 guard once.claim() else { return }
                 if let error {
-                    cont.resume(throwing: ADBError.connectionFailed(error.localizedDescription))
+                    let failure = ADBError.connectionFailed(error.localizedDescription)
+                    self.endConnection(conn, error: failure)
+                    cont.resume(throwing: failure)
                 } else {
                     cont.resume()
                 }
@@ -1063,7 +1087,9 @@ final class ADBClient {
             queue.asyncAfter(deadline: .now() + 15) { [weak self] in
                 if once.claim() {
                     self?.log("发送 \(ADBCommand.name(command)) 15秒无确认，判定连接已死")
-                    cont.resume(throwing: ADBError.timeout("发送 \(ADBCommand.name(command))"))
+                    let failure = ADBError.timeout("发送 \(ADBCommand.name(command))")
+                    self?.endConnection(conn, error: failure)
+                    cont.resume(throwing: failure)
                 }
             }
         }
@@ -1122,6 +1148,7 @@ final class ADBClient {
             let id = UUID()
             enum Outcome {
                 case ready(Data)
+                case offline
                 case busy
                 case waiting
             }
@@ -1131,6 +1158,7 @@ final class ADBClient {
                     buffer = Data(buffer.dropFirst(count))
                     return .ready(data)
                 }
+                guard connection != nil else { return .offline }
                 if waiter != nil { return .busy }
                 waiter = Waiter(id: id, count: count, step: step, continuation: cont)
                 return .waiting
@@ -1138,6 +1166,8 @@ final class ADBClient {
             switch outcome {
             case .ready(let data):
                 cont.resume(returning: data)
+            case .offline:
+                cont.resume(throwing: ADBError.notConnected)
             case .busy:
                 cont.resume(throwing: ADBError.protocolError("并发读取冲突（上一条操作还没结束）"))
             case .waiting:
@@ -1175,13 +1205,13 @@ final class ADBClient {
                     CrashLog.write("ADB: 收到电视第一包数据 \(data.count)字节，前24字节: \(hex)")
                 }
                 let overflow: Bool = self.locked {
+                    guard self.generation == gen, self.connection === conn else { return false }
                     self.buffer.append(data)
                     return self.buffer.count > Self.maxBuffer
                 }
                 if overflow {
                     self.log("接收缓冲区异常膨胀，已断开保护")
-                    self.failWaiter(ADBError.protocolError("电视发送数据异常过多，已断开"))
-                    self.disconnect()
+                    self.endConnection(conn, error: ADBError.protocolError("电视发送数据异常过多，已断开"))
                     return
                 }
                 self.drainWaiter()
@@ -1189,9 +1219,7 @@ final class ADBClient {
             if isComplete || error != nil {
                 let reason = error?.localizedDescription ?? "电视关闭了连接"
                 self.log("连接结束: \(reason)（下次点功能会自动重连）")
-                self.locked { self.connectedFlag = false }
-                self.notifyState(false)
-                self.failWaiter(ADBError.connectionFailed(reason))
+                self.endConnection(conn, error: ADBError.connectionFailed(reason))
                 return
             }
             self.startReceiveLoop(conn: conn, generation: gen)
@@ -1211,12 +1239,4 @@ final class ADBClient {
         }
     }
 
-    private func failWaiter(_ error: Error) {
-        let pending: Waiter? = locked {
-            let w = waiter
-            waiter = nil
-            return w
-        }
-        pending?.continuation.resume(throwing: error)
-    }
 }

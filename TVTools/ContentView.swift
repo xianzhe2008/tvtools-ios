@@ -135,6 +135,9 @@ struct ContentView: View {
             if vm.isConnected && item.supports(vm.sdkInt) {
                 if !vm.deniedInSession {
                     Button("直接安装到电视") { vm.fetch(item) }
+                    if !DeliveryPolicy.preferFile(brand: vm.brandKind, banner: vm.client.deviceBanner, sdk: vm.sdkInt) && vm.sdkInt >= 21 {
+                        Button("兼容安装 · 先传完整 APK") { vm.fetch(item, mode: .fileInstall) }
+                    }
                 }
                 Button("在电视上确认安装") { vm.fetch(item, mode: .confirm) }
                 Button("仅传文件到 Download") { vm.fetch(item, mode: .save) }
