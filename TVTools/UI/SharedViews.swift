@@ -70,7 +70,7 @@ struct AppreciationView: View {
                     .font(.system(size: 34))
                     .foregroundStyle(LinearGradient(colors: [.pink, .orange],
                                                     startPoint: .topLeading, endPoint: .bottomTrailing))
-                Text("谢谢你的支持")
+                Text("谢谢你支持贤哲")
                     .font(.system(size: 26, weight: .bold)).tracking(-0.4).foregroundStyle(.white)
                 Text("这个工具是免费做的，帮到你的话\n扫码请作者喝杯咖啡，金额随意。")
                     .font(.subheadline).foregroundStyle(.white.opacity(0.65))
@@ -170,34 +170,5 @@ struct BreathingDot: View {
         }
         .frame(width: 18, height: 18)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: on)
-    }
-}
-
-struct RadarView: View {
-    @State private var sweep = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    var body: some View {
-        ZStack {
-            // 静态圈用 Canvas 一次画完，不参与每帧重绘
-            Canvas { ctx, size in
-                let center = CGPoint(x: size.width / 2, y: size.height / 2)
-                for i in 1...3 {
-                    let r = CGFloat(i) * 26
-                    let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
-                    ctx.stroke(Path(ellipseIn: rect),
-                               with: .color(.cyan.opacity(0.35 - Double(i) * 0.08)), lineWidth: 1)
-                }
-                let dot = CGRect(x: center.x - 4, y: center.y - 4, width: 8, height: 8)
-                ctx.fill(Path(ellipseIn: dot), with: .color(.cyan))
-            }
-            // 扫掠只做旋转变换（GPU 合成），无阴影无模糊，不抢主线程
-            Capsule().fill(LinearGradient(colors: [.cyan.opacity(0.65), .clear], startPoint: .leading, endPoint: .trailing))
-                .frame(width: 78, height: 3)
-                .offset(x: 39)
-                .rotationEffect(.degrees(sweep ? 360 : 0))
-        }
-        .frame(height: 170)
-        .frame(maxWidth: .infinity)
-        .onAppear { if !reduceMotion { withAnimation(.linear(duration: 3.0).repeatForever(autoreverses: false)) { sweep = true } } }
     }
 }

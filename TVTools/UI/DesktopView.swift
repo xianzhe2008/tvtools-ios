@@ -2,91 +2,133 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 extension ContentView {
-    // MARK: 桌面页
     var desktopTab: some View {
         ScrollView(showsIndicators: false) {
-            LazyVStack(spacing: 16) {
-                officialDesktopHero
-                desktopControlPanel
-                HStack(spacing: 10) {
-                    channelChip("云端桌面", "house.fill", "desktop", [.blue, .purple])
-                    channelChip("云端应用", "square.grid.2x2.fill", "apps", [.orange, .pink])
-                    channelChip("游戏厅", "gamecontroller.fill", "gamehall", [.green, .teal])
-                }
-                if !vm.installPhase.isEmpty || !vm.installError.isEmpty { installProgressCard }
+            LazyVStack(spacing: 14) {
+                Picker("桌面与软件", selection: $storePage) {
+                    Text("Aerial").tag(0)
+                    Text("电视软件").tag(1)
+                    Text("更多桌面").tag(2)
+                }.pickerStyle(.segmented)
+                if !vm.installPhase.isEmpty || !vm.installError.isEmpty || !vm.receipt.isEmpty { installProgressCard }
                 if !vm.desktopNextStep.isEmpty {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "list.number").foregroundStyle(.cyan)
-                        Text(vm.desktopNextStep).font(.subheadline).foregroundStyle(.white.opacity(0.92))
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                        Button { vm.desktopNextStep = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.white.opacity(0.45))
-                        }.buttonStyle(.plain)
-                    }
-                    .padding(14)
-                    .background(Color.cyan.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.cyan.opacity(0.4), lineWidth: 0.9))
+                    Text(vm.desktopNextStep).font(.footnote).foregroundStyle(.mint)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if vm.catalog.isEmpty {
-                    emptyState(symbol: "cloud", title: "清单还没拉下来", desc: "点上方分类，从原工具云端拉取")
-                        .frame(height: 220)
+                if !vm.isConnected {
+                    Button { tab = 0 } label: {
+                        Label("连接电视 · 同一 Wi-Fi", systemImage: "wifi").frame(maxWidth: .infinity)
+                    }.buttonStyle(.bordered).tint(.mint)
+                } else if vm.manualDelivery {
+                    Label("手动安装模式 · 只传文件，不自动弹窗。请在电视文件管理器中确认安装。", systemImage: "hand.tap")
+                        .font(.footnote).foregroundStyle(.orange)
+                }
+                if storePage == 0 {
+                    aerialPanel
                 } else {
-                    ForEach(vm.catalog) { app in catalogCard(app) }
+                    GlassField(placeholder: "搜索名称或用途", text: $storeQuery)
+                    let results = StoreItem.items.filter {
+                        $0.desktop == (storePage == 2) && (storeQuery.isEmpty ||
+                        ($0.name + $0.package + $0.info).localizedCaseInsensitiveContains(storeQuery))
+                    }
+                    if results.isEmpty { Text("没有匹配的项目").foregroundStyle(.secondary) }
+                    ForEach(results) { item in storeRow(item) }
                 }
-                logCard
+                if storePage != 1 { desktopControlPanel }
+                GhostButton(title: "从「文件」选择本地 APK", symbol: "folder", disabled: !vm.isConnected || vm.isBusy) {
+                    showingFilePicker = true
+                }
+                DisclosureGroup("更多云端资源", isExpanded: $showCloud) {
+                    if showCloud {
+                        HStack(spacing: 6) {
+                            channelChip("云端桌面", "house.fill", "desktop", [.blue,.purple])
+                            channelChip("云端应用", "square.grid.2x2", "apps", [.orange,.pink])
+                            channelChip("游戏厅", "gamecontroller", "gamehall", [.green,.teal])
+                        }.disabled(vm.catalogLoading)
+                        if !vm.catalogNotice.isEmpty { Text(vm.catalogNotice).font(.caption) }
+                        ForEach(vm.catalog) { app in catalogCard(app) }
+                    }
+                }.padding(14).glassPanel()
+                DisclosureGroup("诊断日志", isExpanded: $showInstallLog) {
+                    if showInstallLog { logCard }
+                }.padding(14).glassPanel()
             }
-            .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 18)
+            .padding(.horizontal, 16).padding(.vertical, 8)
         }
+        .onChange(of: storePage) { _, _ in storeQuery = "" }
     }
 
-    var officialDesktopHero: some View {
-        VStack(alignment: .leading, spacing: 16) {
+    var aerialPanel: some View {
+        let item = vm.aerialItem
+        return VStack(alignment: .leading, spacing: 15) {
             HStack {
-                Label("TV Desktop", systemImage: "tv")
-                    .font(.title2.weight(.semibold))
+                Image(systemName: "mountain.2.fill").font(.title2).foregroundStyle(.mint)
+                Text(item.name).font(.title2.bold())
                 Spacer()
-                Text("v" + TVDesktopRelease.version)
-                    .font(.caption.monospaced()).foregroundStyle(.mint)
+                Text(item.version).font(.caption.monospaced())
             }
-            // Original, schematic TV display inspired by a minimal launcher:
-            // clean rows of app tiles, no upstream artwork or screenshots.
-            HStack(alignment: .center, spacing: 14) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("你的电视，你的桌面").font(.headline)
-                    Text("轻量应用网格 · 保留原厂桌面")
-                        .font(.caption).foregroundStyle(.secondary)
-                    HStack(spacing: 7) {
-                        ForEach(["play.rectangle", "music.note", "photo", "gearshape"], id: \.self) { symbol in
-                            Image(systemName: symbol)
-                                .font(.system(size: 16, weight: .medium))
-                                .frame(maxWidth: .infinity, minHeight: 38)
-                                .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
-                        }
-                    }
-                }
+            Text(vm.aerialSummary).font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            if vm.isConnected && vm.aerialPresent {
+                PrimaryButton(title: "打开 Aerial 试用", symbol: "play.fill", colors: [.mint, .cyan],
+                              disabled: vm.isBusy, darkText: true) { vm.previewAerial() }
             }
-            .padding(14)
-            .background(Color.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 14))
-            Text("来源：zzusec/tv-desktop · Android API 19+ 编译兼容，具体固件需实测。下载时核对官方 SHA-256。")
+            if vm.aerialHome != nil && vm.isConnected {
+                Button("选择默认主页") { vm.openTVSettings(home: true) }
+                    .buttonStyle(.bordered).disabled(vm.isBusy || vm.sendingSettings)
+            }
+            if vm.isConnected && !vm.desktopStatus.isEmpty {
+                Text(vm.desktopStatus).font(.footnote).foregroundStyle(.mint).textSelection(.enabled)
+            }
+            Divider()
+            Text("先试用，再选主页").font(.headline)
+            Text("① 获取适配版本，在电视确认安装。\n② 刷新桌面，打开 Aerial 试用。\n③ 在系统选择主页后，点「实测主页键」。")
+                .font(.footnote).lineSpacing(4)
+            Text("保留原厂桌面。部分电视限制更换主页，固件开机广告可能仍会出现。")
                 .font(.caption).foregroundStyle(.secondary)
-            PrimaryButton(title: "安装官方 TV Desktop", symbol: "arrow.down.to.line",
-                          colors: [.mint, .teal],
-                          disabled: !vm.isConnected || vm.isBusy, darkText: true) {
-                showOfficialInstallConfirm = true
+            HStack {
+                Button { selectedItem = item } label: {
+                    Label(vm.aerialPresent ? "获取安装包" : "获取 Aerial", systemImage: "arrow.down.circle.fill")
+                        .font(.subheadline.bold()).padding(12)
+                        .background(.mint, in: Capsule()).foregroundStyle(.black)
+                }.disabled(vm.isBusy)
+                Spacer()
+                Link("GitHub 发布页", destination: item.release).font(.footnote).foregroundStyle(.mint)
             }
-            GhostButton(title: "启动预览（不改默认桌面）", symbol: "play.rectangle", disabled: !vm.isConnected || vm.isBusy) {
-                vm.previewOfficialDesktop()
-            }
-            Link(destination: TVDesktopRelease.releaseURL) {
-                Label("查看 GitHub 发布与兼容说明", systemImage: "arrow.up.right")
-                    .font(.caption.weight(.medium))
-            }
-            .foregroundStyle(.mint)
         }
-        .padding(20)
-        .background(Color(red: 0.08, green: 0.17, blue: 0.19), in: RoundedRectangle(cornerRadius: 24))
-        .overlay(RoundedRectangle(cornerRadius: 24).stroke(.mint.opacity(0.22), lineWidth: 1))
+        .padding(19).frame(maxWidth: .infinity, alignment: .leading)
+        .background(LinearGradient(colors: [Color(red: 0.05, green: 0.28, blue: 0.30), Color(red: 0.07, green: 0.10, blue: 0.20)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 25))
+        .overlay(RoundedRectangle(cornerRadius: 25).stroke(.mint.opacity(0.24)))
+    }
+
+    func storeRow(_ item: StoreItem) -> some View {
+        let compatible = !vm.isConnected || item.supports(vm.sdkInt)
+        let installed = vm.isConnected && (vm.packages.contains(item.package) || vm.desktopReport?.enabledPackages?.contains(item.package) == true)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                IconBadge(symbol: item.symbol, colors: item.desktop ? [.teal,.indigo] : [.indigo,.purple], size: 42)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.name).font(.headline)
+                    Text("\(item.version) · \(ByteCountFormatter.string(fromByteCount: Int64(item.bytes), countStyle: .file))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("获取") { selectedItem = item }.buttonStyle(.bordered).tint(.mint).disabled(vm.isBusy)
+            }
+            Text(item.info).font(.footnote).foregroundStyle(.secondary)
+            if !compatible { Text("系统版本不匹配，仅支持保存文件").font(.caption).foregroundStyle(.orange) }
+            HStack {
+                Link("GitHub 发布页", destination: item.release).foregroundStyle(.mint)
+                Spacer()
+                if installed {
+                    Button("打开试用") {
+                        if item.package == TVDesktopRelease.package { vm.previewOfficialDesktop() }
+                        else if let home = vm.desktopReport?.candidates.first(where: { $0.package == item.package }) { vm.previewDesktop(home) }
+                        else { vm.packageAction(item.package, "launch") }
+                    }.disabled(vm.isBusy)
+                }
+            }.font(.footnote)
+        }.padding(16).glassPanel()
     }
 
     var desktopControlPanel: some View {
@@ -103,7 +145,7 @@ extension ContentView {
                 Image(systemName: vm.desktopReport?.current == nil ? "questionmark.circle" : "house.fill")
                     .foregroundStyle(.mint)
             }
-            if !vm.desktopStatus.isEmpty {
+            if storePage != 0 && !vm.desktopStatus.isEmpty {
                 Text(vm.desktopStatus).font(.caption).foregroundStyle(.secondary)
             }
             HStack(spacing: 10) {
@@ -143,6 +185,7 @@ extension ContentView {
                 GhostButton(title: "打开电视设置", symbol: "gearshape", disabled: !vm.isConnected || vm.isBusy) { vm.openTVSettings() }
                 GhostButton(title: "恢复原厂桌面", symbol: "arrow.uturn.backward", disabled: !vm.isConnected || vm.isBusy) { showRestoreConfirm = true }
             }
+            if !vm.settingsNote.isEmpty { Text(vm.settingsNote).font(.footnote).foregroundStyle(.mint) }
             Text("在电视默认应用中手动选择主页应用；预览不切换默认值。不要停用或卸载原厂桌面。")
                 .font(.caption).foregroundStyle(.secondary)
         }
@@ -156,11 +199,11 @@ extension ContentView {
                 Text(title).font(.system(size: 15, weight: .semibold))
             }
             .foregroundStyle(.white)
-            .padding(.horizontal, 15).padding(.vertical, 11)
+            .padding(.horizontal, 6).padding(.vertical, 11).minimumScaleFactor(0.75)
             .background(active ? AnyShapeStyle(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
                                : AnyShapeStyle(.white.opacity(0.08)), in: Capsule())
             .overlay(Capsule().stroke(.white.opacity(active ? 0.35 : 0.14), lineWidth: 0.8))
-            .shadow(color: active ? colors.first?.opacity(0.5) ?? .clear : .clear, radius: 10, y: 5)
+
         }
         .buttonStyle(LiquidPress())
         .animation(.spring(response: 0.35, dampingFraction: 0.8), value: active)

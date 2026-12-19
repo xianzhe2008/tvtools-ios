@@ -130,3 +130,59 @@ enum TVDesktopRelease {
     static let releaseURL = URL(string: repository + "/releases/tag/" + tag)!
     static let downloadURL = repository + "/releases/download/" + tag + "/tv-desktop-2.5.apk"
 }
+
+enum DeliveryPolicy {
+    static func denied(_ reply: String) -> Bool {
+        let value = reply.lowercased()
+        return value.contains("install apk has be disabled from pm by system default") ||
+            value.range(of: #"install_switch_flag\s*[:=]\s*0\b"#, options: .regularExpression) != nil
+    }
+
+    static func manual(model: String, deniedInSession: Bool) -> Bool {
+        deniedInSession || model.lowercased().contains("x32a0")
+    }
+
+    static func succeeded(_ reply: String) -> Bool {
+        let lines = DesktopParser.lines(reply)
+        return !denied(reply) && lines.last == "Success" &&
+            !lines.contains { $0.lowercased().hasPrefix("failure") || $0.lowercased().hasPrefix("error") }
+    }
+}
+
+struct StoreItem: Identifiable {
+    let name, package, version, info: String
+    let sdk: Int
+    let symbol: String
+    let desktop: Bool
+    let url: String
+    let bytes: Int
+    let hash: String
+    var id: String { package }
+    var release: URL { URL(string: URL(string: url)!.deletingLastPathComponent().absoluteString
+        .replacingOccurrences(of: "/releases/download/", with: "/releases/tag/"))! }
+    func supports(_ api: Int) -> Bool {
+        api == 0 || (api >= sdk && (package != "app.orchard.tv.lite" || api <= 20))
+    }
+
+    static let items = [
+        StoreItem(name: "Aerial 标准版", package: "app.orchard.tv", version: "v2.33", info: "整齐的应用网格、壁纸和航拍屏保。支持系统主页选择。", sdk: 21, symbol: "mountain.2.fill", desktop: true,
+                  url: "https://github.com/pengchujin/aerial-tv/releases/download/v2.33/aerial-standard.apk", bytes: 3273085, hash: "91e8ed8e9c68d0351b6f4fcad0a0f16b8471cc9896923138b5172858d40d8ad9"),
+        StoreItem(name: "Aerial Lite", package: "app.orchard.tv.lite", version: "1.53", info: "仅适用于 Android 4.0 至 4.4 的旧电视。", sdk: 14, symbol: "leaf.fill", desktop: true,
+                  url: "https://github.com/pengchujin/aerial-tv/releases/download/v2.33/aerial-lite.apk", bytes: 1020401, hash: "5c3b13dd679d2376117d673e189bc84cb6efae05f0ff00214707299a2ae59ac7"),
+        StoreItem(name: "Projectivy Launcher", package: "com.spocky.projengmenu", version: "4.74", info: "自定义频道和应用行，适合电视和投影仪。", sdk: 0, symbol: "rectangle.3.group.fill", desktop: true,
+                  url: "https://github.com/spocky/miproja1/releases/download/4.74/ProjectivyLauncher-4.74-c101-xda-release.apk", bytes: 11488308, hash: "754b13d8ed9cf12d1b42c99c0e79c41a61e4516ec36d0710ce3d8f6283e509fc"),
+        StoreItem(name: "TV Desktop", package: TVDesktopRelease.package, version: TVDesktopRelease.version, info: "轻量应用网格。上游使用调试签名。", sdk: 19, symbol: "square.grid.2x2.fill", desktop: true,
+                  url: TVDesktopRelease.downloadURL, bytes: TVDesktopRelease.bytes, hash: TVDesktopRelease.sha256),
+        StoreItem(name: "Jellyfin TV", package: "org.jellyfin.androidtv", version: "v0.20.2", info: "在电视上浏览自己的 Jellyfin 媒体库。", sdk: 23, symbol: "play.tv.fill", desktop: false,
+                  url: "https://github.com/jellyfin/jellyfin-androidtv/releases/download/v0.20.2/jellyfin-androidtv-v0.20.2-release.apk", bytes: 29957352, hash: "c7e2c84f916a43d8403b117d64cfd289d0fac16fa86233e9aa06acdf90ac9701"),
+        StoreItem(name: "Nova Video Player", package: "org.courville.nova", version: "v6.6.16", info: "播放本地与局域网影片，通用架构版。", sdk: 0, symbol: "film.fill", desktop: false,
+                  url: "https://github.com/nova-video-player/aos-AVP/releases/download/v6.6.16/org.courville.nova-2678156-6.6.16-20261218.2236-universal-release.apk", bytes: 94836179, hash: "3b15e7d54ea154af25154d8ec24cafc237994bc4e51101be6e6679eb4daca102"),
+        StoreItem(name: "Moonlight", package: "com.limelight", version: "v12.2", info: "将家中电脑的游戏串流到电视。", sdk: 21, symbol: "gamecontroller.fill", desktop: false,
+                  url: "https://github.com/moonlight-stream/moonlight-android/releases/download/v12.2/app-nonRoot-release.apk", bytes: 11137885, hash: "a871f6190365386ef3ac5722a016d4da015ee1555631ec257f6e5dc3f4a45fe0"),
+        StoreItem(name: "TV Bro", package: "com.phlox.tvwebbrowser", version: "v3.2.0", info: "可用遥控器操作的网页浏览器，使用系统 WebView。", sdk: 0, symbol: "globe", desktop: false,
+                  url: "https://github.com/truefedex/tv-bro/releases/download/v3.2.0/tvbro-3.2.0-generic-geckoExcluded.apk", bytes: 4123317, hash: "4e610697825f57b468c5da13a66b9473411d0a39282d2cf4759ca475613de510"),
+        StoreItem(name: "Aerial Views", package: "com.neilturner.aerialviews", version: "1.9.1", info: "给支持更换屏保的设备添加风景视频。", sdk: 24, symbol: "photo.on.rectangle", desktop: false,
+                  url: "https://github.com/theothernt/AerialViews/releases/download/1.9.1/aerial-views-1.9.1.apk", bytes: 10052800, hash: "304ebd233ce814125c6228dd99eeb7a28ff7017b85824e11a2550d6efc8c755b"),
+    ]
+    static func aerial(_ api: Int) -> StoreItem { items[(14...20).contains(api) ? 1 : 0] }
+}

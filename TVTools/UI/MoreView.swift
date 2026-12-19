@@ -5,7 +5,7 @@ extension ContentView {
     // MARK: 更多页
     var moreTab: some View {
         ScrollView(showsIndicators: false) {
-            VStack(spacing: 16) {
+            LazyVStack(spacing: 16) {
                 if !vm.installPhase.isEmpty || !vm.installError.isEmpty { installProgressCard }
                 panel {
                     SectionHeader(title: "Shell 命令", subtitle: "高级玩家通道")
@@ -24,6 +24,7 @@ extension ContentView {
                         maintTile("电视设置", "gearshape.fill", [.gray, .indigo]) { vm.maintenance("settings") }
                         maintTile("重启电视", "arrow.clockwise.circle.fill", [.red, .orange]) { vm.maintenance("reboot") }
                     }
+                    if !vm.settingsNote.isEmpty { Text(vm.settingsNote).font(.caption).foregroundStyle(.mint) }
                     Text("用完关掉电视网络调试，避免同网他人连接。开机广告是固件播的，换桌面去不掉。")
                         .font(.caption).foregroundStyle(.white.opacity(0.5))
                 }
@@ -121,12 +122,14 @@ extension ContentView {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.0.0") · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.1.0") · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }
-                    Text("局域网 ADB · 应用管理 · TV Desktop 官方包校验安装 · HOME 候选与预览 · 手机常用应用网格 · 遥控与截图。桌面设计参考 zzusec/tv-desktop，未复制其界面资源；原云端清单仍可使用。")
+                    Text("局域网 ADB · 应用管理 · Aerial 与电视软件校验下载 · HOME 候选与预览 · 手机常用应用网格 · 遥控与截图。桌面设计参考 zzusec/tv-desktop，未复制其界面资源；原云端清单仍可使用。")
                         .font(.caption).foregroundStyle(.white.opacity(0.55))
+                    Link("Aerial 项目与许可", destination: URL(string: "https://github.com/pengchujin/aerial-tv")!)
+                        .font(.caption).foregroundStyle(.mint)
                     Link("TV Desktop 项目与许可", destination: URL(string: TVDesktopRelease.repository)!)
                         .font(.caption).foregroundStyle(.mint)
                 }

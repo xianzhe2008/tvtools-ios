@@ -11,7 +11,15 @@ extension ContentView {
                 Spacer()
             }
             .padding(.horizontal, 16).padding(.top, 4)
-            if !vm.installPhase.isEmpty || !vm.installError.isEmpty { installProgressCard.padding(.horizontal, 16) }
+            Button {
+                storePage = 1; tab = 2
+            } label: {
+                Label("浏览电视软件库", systemImage: "square.grid.2x2.fill")
+                    .frame(maxWidth: .infinity, minHeight: 36)
+            }.buttonStyle(.bordered).tint(.mint).padding(.horizontal, 16)
+            if !vm.installPhase.isEmpty || !vm.installError.isEmpty || !vm.receipt.isEmpty {
+                installProgressCard.padding(.horizontal, 16)
+            }
             GlassField(placeholder: "搜索中文名 / 包名", text: $vm.searchText)
                 .padding(.horizontal, 16)
             if vm.packages.isEmpty {

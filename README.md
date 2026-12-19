@@ -1,6 +1,12 @@
-# TV 桌面工具 iOS 4.0.0 · TV Desktop 整合版
+# TV 桌面工具 iOS 4.1.0 · 贤哲
 
 以 xianzhe2008/tvtools-ios 的既有 SwiftUI / ADB 工程为基础重构。原有应用标识、图标、赞赏图和底层 ADB 协议（RSA 授权、Shell、Sync、流式安装、截图、按键队列）保留。iOS 18+，使用 Xcode 26 SDK 构建，iOS 26 使用原生标签栏，旧版使用已有兼容标签栏。
+
+## 仅用 iPhone 部署 Aerial
+
+连接已授权的电视后，选择「桌面 → Aerial」。已经启用时先试用，核对守护版标记及 HOME 候选。安装标准版和更换主页是两步。系统不允许更换时可在电视应用菜单打开，不能承诺消除固件开机广告。
+TCL x32a0 默认仅传文件。用电视文件管理器打开 Download 内对应 APK，确认后在手机点「检查电视」。没有文件安装权限时请按厂商提供的方式操作。
+内置 4 项桌面选择及 5 款电视软件，目录离线可见。APK 从各项目的 GitHub Release 按需获取，校验文件长度和 SHA-256。Aerial 来自 [pengchujin/aerial-tv](https://github.com/pengchujin/aerial-tv/releases/tag/v2.33)。安装包不随 IPA 分发。
 
 ## 功能
 
@@ -14,14 +20,14 @@
 
 1. 在自己的 Android TV 上开启网络 ADB 调试并授权手机；在连接页确认设备。
 2. 桌面页刷新 HOME 候选，确认原厂桌面可用。不要删除原厂桌面。
-3. 点击安装官方 TV Desktop，确认下载。固定下载版本为上游 `v2.5-tv.1`、包名 `com.gathin.tvhome`、APK 内版本 2.5 / versionCode 6。
+3. 在「更多桌面」中选择 TV Desktop，确认下载。固定下载版本为上游 `v2.5-tv.1`、包名 `com.gathin.tvhome`、APK 内版本 2.5 / versionCode 6。
 4. 校验文件的官方 SHA-256 和大小（436858 字节）后才传输。APK 使用上游调试证书；签名冲突时不能覆盖安装，不要为此卸载唯一可用桌面。
 5. 点击预览；老固件不支持 HOME 查询时，可使用上游 README 记录的专项启动入口（已安装且启用才启动），并观察电视。预览不会改变默认 HOME。
 6. 在电视的设置 → 应用/默认应用 → 主页应用中手动选择，按主页键实测。各品牌菜单不同、部分电视不支持第三方 HOME。
 7. 恢复原厂桌面：通过电视设置选择原厂主页应用；若已停用，核实原厂包身份后在应用页点启用。不能判断 HOME 时，普通应用页停用、卸载、清除与批量操作会保守拒绝。不要绕过这些限制批量操作系统应用。
 8. 用完关闭电视网络调试。
 
-TV Desktop 声明 Android 4.4/API 19 编译兼容，上游在 Sony BRAVIA 4K 2015 / Android 7 做过实测；本 iOS 整合版本并未逐台验证。Tizen、webOS、仅支持 ADB TLS 配对的设备不支持原 TCP ADB 流程。TCL 等明确禁止静默安装时停止 PM 安装命令，仅调起电视系统安装器，由用户手动确认。
+TV Desktop 声明 Android 4.4/API 19 编译兼容，上游在 Sony BRAVIA 4K 2015 / Android 7 做过实测；本 iOS 整合版本并未逐台验证。Tizen、webOS、仅支持 ADB TLS 配对的设备不支持原 TCP ADB 流程。TCL 等明确禁止静默安装时停止 PM 安装命令，已传输的文件留给用户手动打开，不自动启动安装器。
 
 ## 构建
 
@@ -44,7 +50,7 @@ GitHub Actions 在 PR、main push 或手动运行时执行桌面 Swift 单元测
 
 ```
 TVTools/
-  ADBClient.swift, ADBKey.swift   # 原 ADB 协议/密钥，未改
+  ADBClient.swift, ADBKey.swift   # ADB 协议、单次请求与密钥
   ContentView.swift             # 五页导航、确认弹窗
   Models/
     DesktopCore.swift           # 纯 Foundation：HOME 组件、解析、查询、发布元数据

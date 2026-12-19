@@ -61,7 +61,7 @@ extension TVViewModel {
         }
     }
     static func isProtectedPackage(_ pkg: String) -> Bool {
-        pkg == "android" || pkg == TVDesktopRelease.package || PackageInfo.meta(for: pkg).advice == "不要动" ||
+        pkg == "android" || pkg == "com.spocky.projengmenu" || pkg == TVDesktopRelease.package || PackageInfo.meta(for: pkg).advice == "不要动" ||
         ["systemui", "settings", "packageinstaller", "launcher", "desktop", "home", "inputmethod", "permissioncontroller", "orchard.tv"].contains {
             pkg.lowercased().contains($0)
         }

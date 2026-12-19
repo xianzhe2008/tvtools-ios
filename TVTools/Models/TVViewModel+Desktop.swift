@@ -7,6 +7,13 @@ extension TVViewModel {
         }
         guard isConnected else { desktopReport = nil; return }
         desktopReport = report
+        let pkg = aerialItem.package
+        if report.enabledPackages?.contains(pkg) == true {
+            let reply = try? await client.shell("dumpsys package \(pkg) | grep -m 1 versionName=")
+            if let line = DesktopParser.lines(reply ?? "").first, line.hasPrefix("versionName=") {
+                aerialVersion = String(line.dropFirst(12).prefix(48))
+            } else { aerialVersion = "" }
+        } else { aerialVersion = "" }
         desktopStatus = report.querySupported
             ? "查询到 \(report.candidates.count) 个 HOME 入口"
             : "固件未返回可验证的 HOME 清单"
@@ -34,7 +41,7 @@ extension TVViewModel {
                 desktopStatus = "未能确认该入口仍可用，已取消预览"; return
             }
             do {
-                let reply = try await client.shell("am start \(DesktopService.intent) -n \(shellQuote(component.id))")
+                let reply = try await client.shellOnce("am start \(DesktopService.intent) -n \(shellQuote(component.id))")
                 appendLog("预览 \(component.id)：\(reply)")
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
                 let foreground = DesktopParser.foreground(await topActivity())
@@ -59,7 +66,7 @@ extension TVViewModel {
             }
             do {
                 // Known upstream MainActivity, no default HOME mutation.
-                let reply = try await client.shell("am start -n com.gathin.tvhome/.MainActivity")
+                let reply = try await client.shellOnce("am start -n com.gathin.tvhome/.MainActivity")
                 appendLog("TV Desktop 预览：\(reply)")
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
                 let foreground = DesktopParser.foreground(await topActivity())
@@ -83,7 +90,7 @@ extension TVViewModel {
         Task {
             defer { isBusy = false }
             do {
-                _ = try await client.shell("input keyevent 3")
+                _ = try await client.shellOnce("input keyevent 3")
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 let foreground = DesktopParser.foreground(await topActivity())
                 await inspectDesktops()
@@ -97,14 +104,60 @@ extension TVViewModel {
         }
     }
 
-    func installOfficialDesktop() {
-        guard sdkInt == 0 || sdkInt >= TVDesktopRelease.minSDK else {
-            installError = "电视 Android SDK 低于 19，不支持该版本"; return
+    var aerialItem: StoreItem { StoreItem.aerial(sdkInt) }
+
+    var aerialHome: HomeComponent? {
+        desktopReport?.candidates.first { $0.package == aerialItem.package }
+    }
+
+    var aerialPresent: Bool {
+        desktopReport?.enabledPackages?.contains(aerialItem.package) == true || aerialHome != nil
+    }
+
+    var aerialSummary: String {
+        guard isConnected else { return "连接后检查电视上的版本与主页入口" }
+        guard let report = desktopReport else { return "尚未核对，请刷新桌面" }
+        let prefix = aerialVersion.isEmpty ? "Aerial" : "Aerial \(aerialVersion)"
+        if report.current?.package == aerialItem.package { return "\(prefix) · 系统当前默认主页" }
+        if aerialHome != nil { return "\(prefix) · 已找到主页入口，可预览" }
+        if aerialVersion.lowercased().contains("guard") { return "\(prefix) · 守护版，无标准主页入口。可先打开试用。" }
+        if aerialPresent {
+            return report.querySupported ? "\(prefix) 已启用，但未发现主页入口。请核对是否为守护版。" : "\(prefix) 已启用，固件不支持核对主页入口。"
         }
-        let app = CatalogApp(name: "TV Desktop", package: TVDesktopRelease.package,
-                             version: TVDesktopRelease.version, url: TVDesktopRelease.downloadURL,
-                             desc: "GitHub 固定发布版本")
-        installCatalogApp(app, setHome: true, expectedSHA256: TVDesktopRelease.sha256,
-                          expectedBytes: TVDesktopRelease.bytes)
+        return "未确认 Aerial 已启用。可先在「应用」查看是否停用。"
+    }
+
+    func previewAerial() {
+        if let home = aerialHome { previewDesktop(home); return }
+        guard isConnected, !isBusy, aerialPresent else { return }
+        let pkg = aerialItem.package
+        let activity = pkg.hasSuffix(".lite") ? ".HomeActivity" : ".MainActivity"
+        isBusy = true
+        Task {
+            defer { isBusy = false }
+            do {
+                let reply = try await client.shellOnce("am start -n \(pkg)/\(activity)")
+                appendLog("打开 Aerial \(reply.prefix(180))")
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                desktopStatus = DesktopParser.foreground(await topActivity())?.package == pkg
+                    ? "已确认 Aerial 在前台，未改变默认主页"
+                    : "未能确认前台，请在电视「我的应用」里打开 Aerial"
+            } catch { desktopStatus = "打开请求未确认，请检查电视" }
+        }
+    }
+
+    func checkDelivery() {
+        guard isConnected, !isBusy else { return }
+        isBusy = true
+        Task {
+            defer { isBusy = false }
+            do {
+                try await refreshPackages()
+                await inspectDesktops()
+                if let pkg = savedPackage {
+                    receipt = packages.contains(pkg) ? "已查到目标应用 · 请在电视核对版本" : "暂未查到目标应用 · 请在电视确认安装"
+                } else { receipt = "已刷新应用与桌面，请核对应用列表" }
+            } catch { receipt = "查询未完成，请检查连接后重试" }
+        }
     }
 }

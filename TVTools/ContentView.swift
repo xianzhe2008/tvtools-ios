@@ -11,7 +11,11 @@ struct ContentView: View {
     @State var pendingCatalog: (CatalogApp, Bool)?
     @State var showBatchConfirm = false
     @State var showRestoreConfirm = false
-    @State var showOfficialInstallConfirm = false
+    @State var storePage = 0
+    @State var storeQuery = ""
+    @State var selectedItem: StoreItem?
+    @State var showCloud = false
+    @State var showInstallLog = false
     @State var showLaunch = true
     @Environment(\.accessibilityReduceMotion) var reduceMotion
 
@@ -83,20 +87,28 @@ struct ContentView: View {
         } message: {
             Text("打开电视设置，由你手动选择原厂主页应用。不会停用、卸载或清除任何桌面；若原厂桌面已停用，先在应用页确认并启用。")
         }
-        .alert("安装官方 TV Desktop？", isPresented: $showOfficialInstallConfirm) {
+        .alert(selectedItem?.name ?? "获取 APK", isPresented: Binding(
+            get: { selectedItem != nil }, set: { if !$0 { selectedItem = nil } }
+        ), presenting: selectedItem) { item in
+            if vm.isConnected && item.supports(vm.sdkInt) {
+                if !vm.manualDelivery {
+                    Button("校验并安装到电视") { vm.fetch(item) }
+                }
+                Button("仅传到电视 Download") { vm.fetch(item, saveOnly: true) }
+            }
+            Button("下载到 iPhone") { vm.fetch(item, export: true) }
             Button("取消", role: .cancel) {}
-            Button("校验并安装") { vm.installOfficialDesktop() }
-        } message: {
-            Text("下载 zzusec/tv-desktop v2.5-tv.1，核对官方发布的 SHA-256 后传输。上游 APK 使用调试证书；若签名冲突，保留原厂和当前桌面，不要强行卸载。安装后先预览再手动切换。")
+        } message: { item in
+            Text("\(item.info)\n\(item.package) · \(item.version)\n来自 GitHub 发布页，核对 SHA-256 后交付。\(item.desktop ? "不会自动改主页或移除原厂桌面。" : "")\(vm.manualDelivery ? "\n当前电视采用手动安装。" : "")")
         }
         .alert("安装到电视？", isPresented: Binding(get: { pendingCatalog != nil }, set: { if !$0 { pendingCatalog = nil } })) {
             Button("取消", role: .cancel) { pendingCatalog = nil }
-            Button("下载并安装") {
+            Button(vm.manualDelivery ? "下载并传到电视" : "下载并安装") {
                 if let (app, home) = pendingCatalog { vm.installCatalogApp(app, setHome: home) }
                 pendingCatalog = nil
             }
         } message: {
-            Text(pendingCatalog.map { "\($0.0.name) \($0.0.version)\($0.0.variantBadge.map { "（\($0)）" } ?? "")\n\($0.0.desc)\($0.0.variantNote.map { "\n\($0)" } ?? "")\n来源：原工具云端清单，下载后推送电视安装。\($0.1 ? "装完自动核对 HOME 入口并上屏下一步，默认桌面/守护请在电视上手动确认。" : "")" } ?? "")
+            Text(pendingCatalog.map { "\($0.0.name) \($0.0.version)\($0.0.variantBadge.map { "（\($0)）" } ?? "")\n\($0.0.desc)\($0.0.variantNote.map { "\n\($0)" } ?? "")\n来源：原工具云端清单，未提供发布方校验值。\($0.1 ? "装完自动核对 HOME 入口并上屏下一步，默认桌面/守护请在电视上手动确认。" : "")" } ?? "")
         }
     }
 
@@ -162,6 +174,11 @@ struct ContentView: View {
         VStack(spacing: 0) {
             header
             content().frame(maxWidth: .infinity, maxHeight: .infinity)
+                .phaseAnimator([false, true], trigger: tab) { view, active in
+                    view
+                        .opacity(active && !reduceMotion ? 0.93 : 1)
+                        .offset(y: active && !reduceMotion ? 3 : 0)
+                } animation: { active in active ? nil : .smooth(duration: 0.2) }
         }
     }
 

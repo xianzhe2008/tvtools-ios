@@ -5,6 +5,7 @@ import CryptoKit
 extension TVViewModel {
     func keyEvent(_ code: Int, _ name: String) {
         guard isConnected else { return }
+        if code == 176 { openTVSettings(); return }
         // 按键先入队合并：连按方向键攒成一批，经长连接 shell 流一次发出，
         // 不再每键新建 ADB 流等进程退出（老电视上每键慢几百毫秒）。
         pendingKeys.append((code, name))

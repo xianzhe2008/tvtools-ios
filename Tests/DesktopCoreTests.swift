@@ -47,6 +47,24 @@ struct DesktopCoreTests {
         require(!unknown.querySupported && unknown.current == nil && !unknown.canChangeApps, "unknown firmware fails closed")
         require(unknown.isEnabled(factory) == nil && unknown.isSystem(factory) == nil, "unknown remains unknown")
         require(TVDesktopRelease.sha256.count == 64 && TVDesktopRelease.bytes == 436858, "pinned release metadata")
+        let locked = "Get install_switch_flag: 0\ninstall apk has be disabled from pm by system default!"
+        require(DeliveryPolicy.denied(locked), "TCL refusal")
+        require(!DeliveryPolicy.succeeded(locked + "\nSuccess"), "denial overrides success")
+        require(DeliveryPolicy.manual(model: "TCL X32A0", deniedInSession: false), "x32a0 manual")
+        require(DeliveryPolicy.manual(model: "other", deniedInSession: true), "no second silent retry")
+        require(!DeliveryPolicy.manual(model: "other", deniedInSession: false), "other devices")
+        require(DeliveryPolicy.succeeded("Success\r\n"), "full success line")
+        require(!DeliveryPolicy.succeeded("Failure [bad]\nSuccess"), "ambiguous response")
+        require(StoreItem.aerial(19).package == "app.orchard.tv.lite", "legacy recommendation")
+        require(StoreItem.aerial(21).package == "app.orchard.tv", "standard recommendation")
+        require(!StoreItem.aerial(19).supports(30), "legacy excluded on modern TV")
+        require(StoreItem.items.filter { !$0.desktop }.count == 5, "bundled app listing")
+        require(Set(StoreItem.items.map(\.package)).count == StoreItem.items.count, "unique entries")
+        for item in StoreItem.items {
+            require(item.hash.count == 64 && item.hash.allSatisfy { $0.isHexDigit } &&
+                    item.bytes > 0 && item.release.host == "github.com" && item.url.hasSuffix(".apk") &&
+                    AndroidIdentifier.validPackage(item.package), "release metadata \(item.name)")
+        }
         print("DesktopCoreTests PASS")
     }
 }

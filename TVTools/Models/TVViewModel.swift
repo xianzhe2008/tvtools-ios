@@ -42,6 +42,19 @@ final class TVViewModel: ObservableObject {
     @Published var scanMessage = ""
     @Published var scanProgress = 0
     @Published var catalog: [CatalogApp] = []
+    @Published var catalogLoading = false
+    @Published var catalogNotice = ""
+    @Published var receipt = ""
+    @Published var savedPath = ""
+    @Published var savedPackage: String?
+    @Published var shareAPK: URL?
+    @Published var settingsNote = ""
+    @Published var sendingSettings = false
+    @Published var deniedInSession = false
+    var manualDelivery: Bool {
+        DeliveryPolicy.manual(model: deviceInfo.first { $0.0 == "型号" }?.1 ?? "", deniedInSession: deniedInSession)
+    }
+    var scanTask: Task<Void, Never>?
     @Published var catalogTitle = ""
     @Published var screenshot: UIImage?
     @Published var progress: Double = 0
@@ -51,6 +64,7 @@ final class TVViewModel: ObservableObject {
     @Published var installError = ""
     /// 安装成功后自动核对 HOME 的下一步（上屏常驻卡，不只写日志）
     @Published var desktopNextStep = ""
+    @Published var aerialVersion = ""
     @Published var desktopReport: DesktopReport?
     @Published var desktopStatus = ""
     var installTask: Task<Void, Never>?
@@ -153,15 +167,18 @@ final class TVViewModel: ObservableObject {
 
     func connect(to hostInput: String? = nil) {
         CrashLog.write("点连接按钮 hostInput=\(hostInput ?? "(手动IP)") ip框=\(ipAddress) isBusy=\(isBusy)")
-        guard !isBusy, !keyDraining else { appendLog("正在连接中，别重复点，等日志出结果"); return }
+        guard !isBusy, !keyDraining, !sendingSettings else { appendLog("正在连接中，别重复点，等日志出结果"); return }
         let host = (hostInput ?? ipAddress).trimmingCharacters(in: .whitespaces)
         guard !host.isEmpty else { appendLog("先填电视 IP，或点扫描找电视"); return }
+        stopScan()
+        receipt = ""; savedPath = ""; savedPackage = nil
+        deniedInSession = false; settingsNote = ""; installError = ""
         ipAddress = host
         UserDefaults.standard.set(host, forKey: "tv_ip")
         // 切电视清旧状态：上一台的应用列表/可写目录/SDK 不能串到新电视上
         packages = []; disabledPackages = []; disabledPackageSet = []; deviceInfo = []; storageRows = []
         screenshot = nil; writableDir = nil; sdkInt = 0; brandKind = ""
-        desktopReport = nil; desktopStatus = ""; desktopNextStep = ""; pendingKeys = []
+        aerialVersion = ""; desktopReport = nil; desktopStatus = ""; desktopNextStep = ""; pendingKeys = []
         appendLog("点连接 \(host):5555，开始…")
         isBusy = true
         status = "连接中…电视弹授权框就用遥控器点允许"
@@ -186,9 +203,9 @@ final class TVViewModel: ObservableObject {
         }
     }
     func disconnect() {
-        guard !isBusy, !keyDraining else { appendLog("请等当前操作完成再断开"); return }
+        guard !isBusy, !keyDraining, !sendingSettings else { appendLog("请等当前操作完成再断开"); return }
         client.disconnect(); isConnected = false; status = "未连接"
-        desktopReport = nil; desktopStatus = ""; pendingKeys = []
+        aerialVersion = ""; desktopReport = nil; desktopStatus = ""; pendingKeys = []
         appendLog("已断开。用完记得在电视上关网络调试。")
     }
     func refreshDeviceInfo() {
@@ -226,6 +243,7 @@ final class TVViewModel: ObservableObject {
                                        model: dict["ro.product.model"] ?? "")
             appendLog("兼容识别：\(brandKind.isEmpty ? "通用安卓电视" : brandKind) · 安卓 SDK \(sdkInt)。\(Self.brandTip(brandKind))")
         }
+        deviceInfo = rows
         await inspectDesktops()
         if let home = desktopReport?.current { rows.append(("当前桌面", home.id)) }
         if let df = try? await client.shell("df -h /data") {
@@ -287,11 +305,18 @@ final class TVViewModel: ObservableObject {
         return "把这段日志截图发给开发者，并注明电视品牌型号和安卓版本。"
     }
     // 局域网扫描 5555
+    func stopScan() {
+        guard scanning else { return }
+        scanTask?.cancel()
+        scanning = false
+        scanMessage = "已停止搜索"
+    }
+
     func scanLAN() {
         guard !scanning else { return }
         scanning = true; foundTVs = []; scanMessage = ""; scanProgress = 0
         appendLog("扫描局域网电视（5555 端口）…")
-        Task {
+        scanTask = Task {
             guard let local = Self.localIP() else {
                 scanMessage = "没扫到电视：手机还没连上 Wi-Fi，拿不到局域网 IP。先连家里 Wi-Fi，再点扫描；或在电视设置里看 IP，手动填到上面连接。"
                 appendLog("拿不到手机局域网 IP，先连 Wi-Fi"); scanning = false; return
@@ -309,7 +334,10 @@ final class TVViewModel: ObservableObject {
                     }
                     for await r in group { if let r { found.append(r) } }
                 }
-                scanProgress = min(batchStart + 16, hosts.count)
+                guard !Task.isCancelled else { return }
+                if batchStart % 32 == 0 || batchStart + 16 >= hosts.count {
+                    scanProgress = min(batchStart + 16, hosts.count)
+                }
                 if found.sorted() != foundTVs { foundTVs = found.sorted() }
             }
             foundTVs = found.sorted()

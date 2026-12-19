@@ -343,6 +343,14 @@ final class ADBClient {
         defer { opMutex.release() }
         return try await shellWithReconnect(command)
     }
+    /// A lost reply must never replay a foreground action or installation.
+    func shellOnce(_ command: String) async throws -> String {
+        await opMutex.acquire()
+        defer { opMutex.release() }
+        try await ensureConnected()
+        return try await shellRaw(command)
+    }
+
     private func shellWithReconnect(_ command: String) async throws -> String {
         do {
             try await ensureConnected()
@@ -421,7 +429,7 @@ final class ADBClient {
 
     private func pushFileOnce(localURL: URL, remotePath: String, progress: @escaping (Int64, Int64) -> Void) async throws {
         guard isConnected else { throw ADBError.notConnected }
-        let data = try Data(contentsOf: localURL)
+        let data = try Data(contentsOf: localURL, options: .mappedIfSafe)
         guard data.count <= 512 * 1_048_576 else {
             throw ADBError.syncFailed("文件过大（\(data.count / 1_048_576)MB），暂不支持推送")
         }
@@ -802,100 +810,18 @@ final class ADBClient {
 
     // MARK: - 流式安装（不落文件）
 
-    /// 流式安装（不落文件）：APK 字节直接喂给安装器，绕开目录权限与
-    /// sdcardfs 的 avc denied（TCL 实测落盘装被 SELinux 拒读）。
-    /// 关键：必须用 shell: 前缀。exec: 通道客户端发 CLSE 表示 EOF 时
-    /// adbd 直接杀进程，安装器来不及回话（实机两路均无输出）；
-    /// shell: 通道 CLSE 只关 stdin，stdout 还能把 Success 送回来。
-    /// 原安卓工具同款：shell:pm install-write -S <size> <session> -。
-    /// 顺序：shell pm -S -> shell cmd package -S -> 会话式 create/write/commit。
+    /// Only one install request. An ambiguous response is never replayed.
     func streamInstall(localURL: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> String {
         let reporter = TransferProgressReporter(progress)
         await opMutex.acquire()
         defer { opMutex.release() }
         try await ensureConnected()
-        let data = try Data(contentsOf: localURL)
-        var lastOutput = ""
+        let data = try Data(contentsOf: localURL, options: .mappedIfSafe)
         reporter.report(0, Int64(data.count))
-        for installer in ["pm install -r -t -S \(data.count)",
-                          "cmd package install -r -t -S \(data.count)"] {
-            log("流式安装试: shell:\(installer)（不落文件）")
-            reporter.report(0, Int64(data.count))
-            do {
-                let out = try await streamWriteCollect(service: "shell:\(installer)",
-                                                       data: data, progress: { reporter.report($0, $1) })
-                lastOutput = out
-                log("流式安装输出: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
-                if out.contains("Success") { return out }
-                if isTCLInstallPolicyDenial(out) {
-                    log("电视明确拒绝静默安装；停止尝试其他 PM 安装命令，不修改安全策略")
-                    return out
-                }
-            } catch {
-                lastOutput = error.localizedDescription
-                log("流式安装 \(installer) 失败: \(error.localizedDescription)")
-                if isTCLInstallPolicyDenial(error.localizedDescription) {
-                    log("错误包含电视安装策略拒绝信息；停止 PM 备用路线")
-                    return lastOutput
-                }
-                if !isConnected { try await ensureConnected() }
-            }
-        }
-        // 会话式安装：install-create -> install-write -（stdin 喂字节）-> install-commit
-        log("流式安装改走会话式: install-create/write/commit")
-        reporter.report(0, Int64(data.count))
-        do {
-            let out = try await sessionInstall(data: data, progress: { reporter.report($0, $1) })
-            lastOutput = out
-            log("会话式安装输出: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
-            if out.contains("Success") { return out }
-            if isTCLInstallPolicyDenial(out) {
-                log("会话式安装被电视策略拒绝；不再继续 PM 安装尝试")
-                return out
-            }
-        } catch {
-            lastOutput = error.localizedDescription
-            log("会话式安装失败: \(error.localizedDescription)")
-            if isTCLInstallPolicyDenial(error.localizedDescription) {
-                log("错误包含电视安装策略拒绝信息；不再继续 PM 安装尝试")
-                return lastOutput
-            }
-            if !isConnected { try? await ensureConnected() }
-        }
-        return lastOutput
+        return try await streamWriteCollect(service: "shell:pm install -r -t -S \(data.count)",
+                                            data: data, progress: { reporter.report($0, $1) })
     }
 
-    private func isTCLInstallPolicyDenial(_ text: String) -> Bool {
-        let value = text.lowercased()
-        return value.contains("get install_switch_flag: 0")
-            || value.contains("install apk has be disabled from pm by system default")
-    }
-
-    private func sessionInstall(data: Data, progress: @escaping (Int64, Int64) -> Void) async throws -> String {
-        let createOut = try await shellRaw("pm install-create -r -t -S \(data.count)")
-        log("install-create 回复: \(createOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
-        // 回复形如 Success: created install session [123456]
-        guard let open = createOut.lastIndex(of: "["),
-              let close = createOut.lastIndex(of: "]"), open < close,
-              let session = Int(createOut[createOut.index(after: open)..<close]) else {
-            throw ADBError.syncFailed("install-create 没拿到会话号: \(createOut.prefix(100))")
-        }
-        do {
-            let writeOut = try await streamWriteCollect(
-                service: "shell:pm install-write -S \(data.count) \(session) base -",
-                data: data, progress: progress)
-            log("install-write 回复: \(writeOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
-            guard writeOut.contains("Success") else {
-                throw ADBError.syncFailed("install-write 未成功: \(writeOut.prefix(100))")
-            }
-        } catch {
-            _ = try? await shellRaw("pm install-abandon \(session)")
-            throw error
-        }
-        return try await shellRaw("pm install-commit \(session)")
-    }
-
-    /// 打开 exec 流，把 data 分片喂进去（等 OKAY 流控），关流 EOF 后收集输出到 CLSE。
     private func streamWriteCollect(service: String, data: Data,
                                     progress: @escaping (Int64, Int64) -> Void) async throws -> String {
         let (localID, remoteID) = try await openStream(service: service, step: "流式安装等电视接受")

@@ -45,32 +45,16 @@ struct GlassPanel: ViewModifier {
 }
 extension View { func glassPanel(_ r: CGFloat = DS.cardRadius) -> some View { modifier(GlassPanel(radius: r)) } }
 
-/// 全 App 按钮按压反馈：玻璃高亮、缩放回弹、轻震，松手恢复。
-/// 注意不要加扩散圆圈——旧版圆圈逻辑反了，未按时常驻在每个按钮上。
 struct LiquidPress: ButtonStyle {
     var cornerRadius: CGFloat = 19
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         let pressed = configuration.isPressed
         configuration.label
-            .background(
-                LinearGradient(colors: [.white.opacity(pressed ? 0.38 : 0.0),
-                                        .cyan.opacity(pressed ? 0.20 : 0.0),
-                                        .purple.opacity(pressed ? 0.16 : 0.0)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing),
-                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(LinearGradient(colors: [.white.opacity(pressed ? 0.85 : 0.18),
-                                                    .white.opacity(pressed ? 0.25 : 0.04)],
-                                           startPoint: .topLeading, endPoint: .bottomTrailing),
-                            lineWidth: pressed ? 1.4 : 0.8))
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .scaleEffect(pressed ? 0.92 : 1)
-            .brightness(pressed ? 0.14 : 0)
-            .animation(.spring(response: 0.32, dampingFraction: 0.52), value: pressed)
-            .onChange(of: pressed) { _, now in
-                if now { UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.6) }
-            }
+            .background(Color.white.opacity(pressed ? 0.16 : 0), in: RoundedRectangle(cornerRadius: cornerRadius))
+            .scaleEffect(pressed && !reduceMotion ? 0.968 : 1)
+            .animation(reduceMotion ? nil : (pressed ? .easeOut(duration: 0.07) : .snappy(duration: 0.22)), value: pressed)
+            .sensoryFeedback(.impact(weight: .light, intensity: 0.65), trigger: pressed) { _, down in down }
     }
 }
 

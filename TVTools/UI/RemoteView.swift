@@ -6,9 +6,10 @@ extension ContentView {
     // MARK: 遥控页
     var remoteTab: some View {
         ScrollView(showsIndicators: false) {
-            VStack(spacing: 16) {
+            LazyVStack(spacing: 16) {
                 panel {
                     SectionHeader(title: "遥控器", subtitle: vm.isConnected ? "按键直达电视" : "先连接电视才能用")
+                    if !vm.settingsNote.isEmpty { Text(vm.settingsNote).font(.caption).foregroundStyle(.mint) }
                     dpad.frame(maxWidth: .infinity).padding(.vertical, 6)
                     HStack(spacing: 10) {
                         remotePill("返回", "arrow.uturn.backward", 4)
