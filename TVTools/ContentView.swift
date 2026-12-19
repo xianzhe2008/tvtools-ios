@@ -20,7 +20,7 @@ struct ContentView: View {
     @State var showLaunch = true
     @Environment(\.accessibilityReduceMotion) var reduceMotion
 
-    var body: some View {
+    private var pages: some View {
         ZStack {
             // 静态背景不随业务状态重绘（共享渲染、只在需要时绘制）
             AuroraBackground().equatable()
@@ -50,6 +50,10 @@ struct ContentView: View {
                     .zIndex(10)
             }
         }
+    }
+
+    private var shell: some View {
+        pages
         .preferredColorScheme(.dark)
         .buttonStyle(LiquidPress())
         .scrollDismissesKeyboard(.interactively)
@@ -65,6 +69,10 @@ struct ContentView: View {
         .fileImporter(isPresented: $showingFilePicker, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
             if case .success(let urls) = result, let url = urls.first { localAPK = url }
         }
+    }
+
+    private var localInstall: some View {
+        shell
         .alert("本地 APK", isPresented: Binding(get: { localAPK != nil }, set: { if !$0 { localAPK = nil } }), presenting: localAPK) { url in
             if !vm.deniedInSession {
                 Button("直接安装到电视") { vm.installAPK(url: url, mode: .direct) }
@@ -75,6 +83,10 @@ struct ContentView: View {
         } message: { url in
             Text("请核对来源。文件名为 " + url.lastPathComponent)
         }
+    }
+
+    private var applicationActions: some View {
+        localInstall
         .alert("确认操作？", isPresented: Binding(get: { pendingAction != nil }, set: { if !$0 { pendingAction = nil } })) {
             Button("取消", role: .cancel) { pendingAction = nil }
             Button("继续", role: .destructive) {
@@ -98,9 +110,13 @@ struct ContentView: View {
         } message: {
             Text("打开电视设置，由你手动选择原厂主页应用。不会停用、卸载或清除任何桌面；若原厂桌面已停用，先在应用页确认并启用。")
         }
+    }
+
+    private var storeInstall: some View {
+        applicationActions
         .alert(selectedItem?.name ?? "获取 APK", isPresented: Binding(
             get: { selectedItem != nil }, set: { if !$0 { selectedItem = nil } }
-        ), presenting: selectedItem) { item in
+        ), presenting: selectedItem) { (item: StoreItem) in
             if vm.isConnected && item.supports(vm.sdkInt) {
                 if !vm.deniedInSession {
                     Button("直接安装到电视") { vm.fetch(item) }
@@ -113,7 +129,11 @@ struct ContentView: View {
         } message: { item in
             Text("\(item.info)\n\(item.package) · \(item.version)\n来自 GitHub 发布页，核对 SHA-256 后交付。\(item.desktop ? "不会自动改主页或移除原厂桌面。" : "")\n直接安装可能没有弹窗。检测到静默安装受限时，改为请求电视确认一次。")
         }
-        .alert("安装到电视？", isPresented: Binding(get: { pendingCatalog != nil }, set: { if !$0 { pendingCatalog = nil } }), presenting: pendingCatalog) { entry in
+    }
+
+    var body: some View {
+        storeInstall
+        .alert("安装到电视？", isPresented: Binding(get: { pendingCatalog != nil }, set: { if !$0 { pendingCatalog = nil } }), presenting: pendingCatalog) { (entry: (CatalogApp, Bool)) in
             if !vm.deniedInSession {
                 Button("直接安装到电视") { vm.installCatalogApp(entry.0, setHome: entry.1) }
             }

@@ -755,34 +755,31 @@ final class ADBClient {
     // MARK: - 遥控长连接按键
 
     /// 批量发遥控按键：复用一条交互 shell 流，写一行 input keyevent 多键码。
-    /// 长连接失败自动降级为一次性 shell 命令，断线自动重连重试。
+    /// Only use a fallback before any key was sent. Lost ACKs must not replay a power toggle.
     func sendKeys(_ codes: [Int]) async throws {
         guard !codes.isEmpty else { return }
         await opMutex.acquire()
         defer { opMutex.release() }
         try await ensureConnected()
-        do {
-            try await sendKeysViaStream(codes)
-        } catch {
-            log("遥控长连接失效（\(error.localizedDescription)），降级一次性命令")
-            locked { keyLocalID = 0; keyRemoteID = 0 }
-            let cmd = "input keyevent " + codes.map(String.init).joined(separator: " ")
+        if locked({ keyLocalID }) == 0 {
             do {
-                _ = try await shellRaw(cmd)
+                let stream = try await openStream(service: "shell:", step: "遥控长连接等电视接受")
+                locked { keyLocalID = stream.localID; keyRemoteID = stream.remoteID }
             } catch {
-                guard isRetryable(error), locked({ lastHost }) != nil else { throw error }
-                try await ensureConnected()
+                let cmd = "input keyevent " + codes.map(String.init).joined(separator: " ")
                 _ = try await shellRaw(cmd)
+                return
             }
+        }
+        do { try await sendKeysViaStream(codes) }
+        catch {
+            locked { keyLocalID = 0; keyRemoteID = 0 }
+            log("按键结果未知，未重复发送")
+            throw error
         }
     }
 
     private func sendKeysViaStream(_ codes: [Int]) async throws {
-        if locked({ keyLocalID }) == 0 {
-            let (localID, remoteID) = try await openStream(service: "shell:", step: "遥控长连接等电视接受")
-            locked { keyLocalID = localID; keyRemoteID = remoteID }
-            log("遥控长连接已建立，后续按键复用")
-        }
         let (localID, remoteID) = locked { (keyLocalID, keyRemoteID) }
         let line = "input keyevent " + codes.map(String.init).joined(separator: " ") + "\n"
         try await sendMessage(command: ADBCommand.wrte, arg0: localID, arg1: remoteID,

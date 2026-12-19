@@ -131,6 +131,16 @@ enum TVDesktopRelease {
     static let downloadURL = repository + "/releases/download/" + tag + "/tv-desktop-2.5.apk"
 }
 
+enum RemoteGesture {
+    static func command(x: CGFloat, y: CGFloat) -> (Int, String)? {
+        let distance = max(abs(x), abs(y))
+        if distance < 10 { return (23, "确认") }
+        if distance < 22 { return nil }
+        if abs(x) > abs(y) { return x > 0 ? (22, "右") : (21, "左") }
+        return y > 0 ? (20, "下") : (19, "上")
+    }
+}
+
 enum DeliveryPolicy {
     static func denied(_ reply: String) -> Bool {
         let value = reply.lowercased()

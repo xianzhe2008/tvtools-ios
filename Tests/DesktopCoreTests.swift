@@ -82,6 +82,12 @@ struct DesktopCoreTests {
                     item.bytes > 0 && item.release.host == "github.com" && item.url.hasSuffix(".apk") &&
                     AndroidIdentifier.validPackage(item.package), "release metadata \(item.name)")
         }
+        require(RemoteGesture.command(x: 2, y: 3)?.0 == 23, "tap")
+        require(RemoteGesture.command(x: 13, y: -2) == nil, "ignore small drift")
+        require(RemoteGesture.command(x: 4, y: -22)?.0 == 19, "up")
+        require(RemoteGesture.command(x: 0, y: 44)?.0 == 20, "down")
+        require(RemoteGesture.command(x: -32, y: 10)?.0 == 21, "left")
+        require(RemoteGesture.command(x: 50, y: -15)?.0 == 22, "right")
         print("DesktopCoreTests PASS")
     }
 }

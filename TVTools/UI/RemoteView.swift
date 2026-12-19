@@ -96,7 +96,7 @@ extension ContentView {
 private struct RemoteSurface<Extras: View>: View {
     @ObservedObject var vm: TVViewModel
     let connect: () -> Void
-    @ViewBuilder let extras: () -> Extras
+    let extras: () -> Extras
     @State private var showTools = false
     @State private var powerPrompt = false
     @AppStorage("tvtools.remote.touch") private var touch = false
@@ -105,11 +105,63 @@ private struct RemoteSurface<Extras: View>: View {
     var body: some View {
         GeometryReader { geo in
             let short = geo.size.height < 515
-            let gap: CGFloat = short ? 8 : 13
+            let gap: CGFloat = geo.size.height < 402 ? 5 : (short ? 8 : 13)
             let key: CGFloat = short ? 46 : 58
             let reserved: CGFloat = !short && geo.size.height >= 558 ? 42 : 0
-            let deck = max(154, min(318, geo.size.width - 32, geo.size.height - 3 * key - 5 * gap - 56 - reserved))
+            let available: CGFloat = geo.size.height - (3 * key) - (5 * gap) - 56 - reserved
+            let deck: CGFloat = max(154, min(318, geo.size.width - 32, available))
             VStack(spacing: gap) {
+                controlsHeader
+                Spacer(minLength: 0)
+                if reserved > 0 && !vm.settingsNote.isEmpty {
+                    Text(vm.settingsNote).font(.caption).foregroundStyle(.secondary).lineLimit(2).frame(maxHeight: 28)
+                }
+                HStack(spacing: 10) {
+                    remoteKey("音量减", "speaker.minus.fill", 25, height: key, repeatable: true)
+                    remoteKey("静音", "speaker.slash.fill", 164, height: key)
+                    remoteKey("音量加", "speaker.plus.fill", 24, height: key, repeatable: true)
+                }
+                Group {
+                    if touch && vm.isConnected {
+                        ThumbTrackpad(send: send)
+                    } else {
+                        pad(size: deck)
+                    }
+                }.frame(width: deck, height: deck)
+                .disabled(!vm.isConnected).opacity(vm.isConnected ? 1 : 0.45)
+                HStack(spacing: 10) {
+                    if !right { backKey(key) }
+                    remoteKey("菜单", "line.3.horizontal", 82, height: key, caption: true)
+                    remoteKey("主页", "house.fill", 3, height: key, caption: true)
+                    if right { backKey(key) }
+                }
+            }
+            .frame(maxWidth: 440)
+            .padding(.horizontal, 16).padding(.bottom, geo.size.height < 402 ? 4 : 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        }
+        .confirmationDialog("切换电视电源？", isPresented: $powerPrompt, titleVisibility: .visible) {
+            Button("发送电源键", role: .destructive) { send(26, "电源") }
+            Button("取消", role: .cancel) {}
+        } message: { Text("电视待机后，手机可能无法再次唤醒它。") }
+        .sheet(isPresented: $showTools) {
+            NavigationStack {
+                VStack {
+                    Picker("常用手", selection: $right) {
+                        Text("返回键靠左").tag(false)
+                        Text("返回键靠右").tag(true)
+                    }.pickerStyle(.segmented).padding(.horizontal)
+                    extras()
+                }
+                .navigationTitle("遥控工具").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("完成") { showTools = false } }
+                }
+            }.preferredColorScheme(.dark)
+        }
+    }
+
+    @ViewBuilder private var controlsHeader: some View {
                 HStack(spacing: 10) {
                     Button { powerPrompt = true } label: {
                         Image(systemName: "power").font(.title3.bold()).foregroundStyle(.red)
@@ -138,58 +190,11 @@ private struct RemoteSurface<Extras: View>: View {
                         Text("触控板").tag(true)
                     }.pickerStyle(.segmented).frame(maxWidth: 285)
                 }
-                Spacer(minLength: 0)
-                if reserved > 0 && !vm.settingsNote.isEmpty {
-                    Text(vm.settingsNote).font(.caption).foregroundStyle(.secondary).lineLimit(2).frame(maxHeight: 28)
-                }
-                HStack(spacing: 10) {
-                    remoteKey("音量减", "speaker.minus.fill", 25, height: key, repeatable: true)
-                    remoteKey("静音", "speaker.slash.fill", 164, height: key)
-                    remoteKey("音量加", "speaker.plus.fill", 24, height: key, repeatable: true)
-                }
-                Group {
-                    if touch && vm.isConnected {
-                        ThumbTrackpad(send: send)
-                    } else {
-                        pad(size: deck)
-                    }
-                }.frame(width: deck, height: deck)
-                .disabled(!vm.isConnected).opacity(vm.isConnected ? 1 : 0.45)
-                HStack(spacing: 10) {
-                    if !right { backKey(key) }
-                    remoteKey("菜单", "line.3.horizontal", 82, height: key, caption: true)
-                    remoteKey("主页", "house.fill", 3, height: key, caption: true)
-                    if right { backKey(key) }
-                }
-            }
-            .frame(maxWidth: 440)
-            .padding(.horizontal, 16).padding(.bottom, 12)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        }
-        .confirmationDialog("切换电视电源？", isPresented: $powerPrompt, titleVisibility: .visible) {
-            Button("发送电源键", role: .destructive) { send(26, "电源") }
-            Button("取消", role: .cancel) {}
-        } message: { Text("电视待机后，手机可能无法再次唤醒它。") }
-        .sheet(isPresented: $showTools) {
-            NavigationStack {
-                VStack {
-                    Picker("常用手", selection: $right) {
-                        Text("返回键靠左").tag(false)
-                        Text("返回键靠右").tag(true)
-                    }.pickerStyle(.segmented).padding(.horizontal)
-                    extras()
-                }
-                .navigationTitle("遥控工具").navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) { Button("完成") { showTools = false } }
-                }
-            }.preferredColorScheme(.dark)
-        }
     }
 
     private func send(_ code: Int, _ name: String) {
         guard vm.isConnected else { return }
-        if [19,20,21,22,24,25].contains(code), vm.pendingKeys.count >= 3 { return }
+        if [19,20,21,22,24,25].contains(code), vm.keyDraining { return }
         vm.keyEvent(code, name)
     }
 
@@ -269,11 +274,8 @@ private struct ThumbTrackpad: View {
         .gesture(DragGesture(minimumDistance: 0)
             .updating($offset) { value, state, _ in state = value.translation }
             .onEnded { value in
-                let x = value.translation.width, y = value.translation.height
-                if max(abs(x), abs(y)) < 10 { send(23, "确认") }
-                else if max(abs(x), abs(y)) < 22 { return }
-                else if abs(x) > abs(y) { send(x > 0 ? 22 : 21, x > 0 ? "右" : "左") }
-                else { send(y > 0 ? 20 : 19, y > 0 ? "下" : "上") }
+                guard let command = RemoteGesture.command(x: value.translation.width, y: value.translation.height) else { return }
+                send(command.0, command.1)
                 feedback += 1
             })
         .sensoryFeedback(.selection, trigger: feedback)
