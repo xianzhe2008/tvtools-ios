@@ -88,7 +88,7 @@ extension ContentView {
                     vm.fetch(item, mode: .deploy)
                 }
             }
-            Text("自动下载、校验、传输并请求安装。若电视限制直接安装，会尝试打开系统安装器，请在电视上确认。安装后先试用，再选择默认主页。")
+            Text("下载校验后交给电视安装器。支持的 TCL 机型直接写入安装会话，成功时可能没有弹窗。若电视要求确认，请看电视屏幕。")
                 .font(.footnote).lineSpacing(4)
             Text("保留原厂桌面。部分电视限制更换主页，固件开机广告可能仍会出现。")
                 .font(.caption).foregroundStyle(.secondary)

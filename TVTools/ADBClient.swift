@@ -918,11 +918,14 @@ final class ADBClient {
     // MARK: - 流式安装（不落文件）
 
     // One PackageInstaller transaction. Never retry a commit after losing the reply.
-    func sessionInstall(localURL: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> String {
+    func sessionInstall(localURL: URL, progress: @escaping (Int64, Int64) -> Void,
+                        willCommit: @MainActor () throws -> Void) async throws -> String {
         await opMutex.acquire()
         defer { opMutex.release() }
         try await ensureConnected()
         let bytes = try Data(contentsOf: localURL, options: .mappedIfSafe)
+        guard !bytes.isEmpty, bytes.count <= 512 * 1_048_576 else { throw DeliveryError("APK 大小异常") }
+        try Task.checkCancellation()
         let start = try await shellRaw("pm install-create -r -S \(bytes.count)")
         log("创建安装会话 \(start.prefix(140))")
         guard let id = DeliveryPolicy.sessionID(start) else {
@@ -935,11 +938,13 @@ final class ADBClient {
                 service: "exec:pm install-write -S \(bytes.count) \(id) base.apk -",
                 data: bytes, progress: { reporter.report($0, $1) })
             log("写入安装会话 \(reply.prefix(180))")
-            guard DeliveryPolicy.writeSucceeded(reply) else {
+            guard DeliveryPolicy.writeSucceeded(reply, expected: bytes.count) else {
                 _ = try? await shellRaw("pm install-abandon \(id)")
                 return "Failure [系统未确认写入] " + String(reply.prefix(240))
             }
-            log("提交本次安装，等待系统确认")
+            try Task.checkCancellation()
+            try await willCommit()
+            log("会话已写入 \(bytes.count) 字节，提交一次，等待系统确认")
             submitted = true
             let result = try await shellRaw("pm install-commit \(id)", timeout: 120)
             if !DeliveryPolicy.succeeded(result) && result.contains("Failure") {

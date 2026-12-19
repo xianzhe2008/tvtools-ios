@@ -12,7 +12,7 @@ struct DeliveryError: Error { init(_ message: String) {} }
 
 @main
 struct TransportReset {
-    static func main() async throws {
+    @MainActor static func main() async throws {
         let client = ADBClient()
         client.setLogHandler { print($0) }
         let host = "127.0.0.1"
@@ -37,6 +37,14 @@ struct TransportReset {
         let tcl = await client.checkAPK("/data/local/tmp/app.orchard.tv-ABCDEF.apk", expected: 3273085, digest: nil)
         precondition(tcl == .verified)
         print("PASS: fragmented STAT, SDK 28 size, bad shell, fallback wc, SHA readback, corrupt and partial files")
+        var commits = 0
+        let installed = try await client.sessionInstall(localURL: file, progress: { _, _ in }) { commits += 1 }
+        precondition(DeliveryPolicy.succeeded(installed) && commits == 1)
+        let short = try await client.sessionInstall(localURL: file, progress: { _, _ in }) { commits += 1 }
+        precondition(!DeliveryPolicy.succeeded(short) && commits == 1)
+        let denied = try await client.sessionInstall(localURL: file, progress: { _, _ in }) { commits += 1 }
+        precondition(DeliveryPolicy.denied(denied) && commits == 1)
+        print("PASS: session streams exact bytes, short write abandoned, disabled switch respected")
         do {
             _ = try await client.shellOnce("pm install -r /data/local/tmp/fixture.apk", timeout: 4)
             fatalError("Unexpected success after dropped reply")
@@ -46,6 +54,14 @@ struct TransportReset {
         try await client.connect(host: host, port: port)
         let answer = try await client.shell("pm path com.example.test")
         precondition(answer == "package:/data/app/com.example.test/base.apk\n")
+        do {
+            _ = try await client.sessionInstall(localURL: file, progress: { _, _ in }) { commits += 1 }
+            fatalError("Expected dropped commit acknowledgement")
+        } catch { precondition(!client.isConnected && commits == 2) }
+        try await client.connect(host: host, port: port)
+        let finalPath = try await client.shell("pm path com.example.test")
+        precondition(finalPath == answer)
+        print("PASS: lost commit response followed only by package query")
         client.disconnect()
         print("PASS: reset and read-only reconciliation")
     }

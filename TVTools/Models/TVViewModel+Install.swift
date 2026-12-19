@@ -331,26 +331,46 @@ extension TVViewModel {
         var route = DeliveryPolicy.route(mode, denied: deniedInSession, banner: deliveryBanner,
                                          sdk: sdkInt, preferSession: brandKind.contains("TCL"), preferFile: fileFirst)
         savedPackage = pkg
+        savedDigest = digest
         savedIsDesktop = setHomePackage != nil
         if let pkg { previousInstall = await installedFingerprint(pkg) }
         appendLog("安装任务 \(pkg ?? "本地 APK") · SDK \(sdkInt) · \(route)")
-        let out: String
+        var out: String
         beginTransfer(totalBytes: total, label: (route == .stream || route == .session) ? "正在传输并请求安装…" : "正在传输到电视…")
         let generation = progressGeneration
         let report: (Int64, Int64) -> Void = { [weak self] sent, total in
             Task { @MainActor in self?.updateProgress(sentBytes: sent, totalBytes: total, generation: generation) }
         }
+        @MainActor func submitSession() async throws -> String {
+            guard client.connectedHost == host, client.deviceBanner == deliveryBanner else {
+                throw DeliveryError("电视连接变化，未创建安装会话。")
+            }
+            installSubmitted = false
+            receipt = "正在写入电视安装会话"
+            installPhase = "正在直接传给电视安装器…"
+            appendLog("使用系统安装会话，直接写入 \(total) 字节，不依赖临时 APK 路径")
+            do {
+                return try await client.sessionInstall(localURL: tempURL, progress: report) {
+                    guard self.client.connectedHost == host, self.client.deviceBanner == self.deliveryBanner else {
+                        throw DeliveryError("电视连接变化，未提交安装会话。")
+                    }
+                    self.installSubmitted = true
+                    self.receipt = "安装结果待确认"
+                    self.installPhase = "写入完成，正在等待电视安装结果…"
+                }
+            } catch {
+                if !installSubmitted { receipt = "会话写入中断，尚未提交安装" }
+                throw error
+            }
+        }
         receipt = "正在准备安装"
-        if route == .session || route == .stream {
+        if route == .session {
+            out = try await submitSession()
+        } else if route == .stream {
             installSubmitted = true
             receipt = "安装结果待确认"
-        }
-        if route == .session {
-            out = try await client.sessionInstall(localURL: tempURL, progress: report)
-        } else if route == .stream {
             out = try await client.streamInstall(localURL: tempURL, progress: report)
         } else {
-            savedDigest = digest
             if digest == nil && total <= 32 * 1_048_576 {
                 savedDigest = try await Task.detached {
                     let bytes = try Data(contentsOf: tempURL, options: .mappedIfSafe)
@@ -400,16 +420,36 @@ extension TVViewModel {
             }
         }
         appendLog("安装回复 \(out.prefix(250))")
-        if DeliveryPolicy.denied(out) {
-            deniedInSession = true
+        let openFailed = route == .legacy && DeliveryPolicy.cannotOpen(out, path: savedPath)
+        if openFailed {
+            installSubmitted = false
+            receipt = "电视安装器无法读取临时 APK"
+            guard mode == .deploy, client.connectedHost == host, client.deviceBanner == deliveryBanner else {
+                savedPath = ""
+                installError = "请重连后选择「更多安装方式 → 在电视上确认安装」。无需更改电视安装开关。"
+                return
+            }
+            if sdkInt >= 21 {
+                appendLog("系统明确无法打开本次 APK，改用安装会话，不重复提交文件路径")
+                route = .session
+                out = try await submitSession()
+                appendLog("会话回复 \(out.prefix(250))")
+            }
+        }
+        let refused = DeliveryPolicy.denied(out)
+        let unsupported = route == .session && !installSubmitted && DeliveryPolicy.sessionUnsupported(out)
+        if refused || unsupported || (openFailed && route == .legacy) {
+            if refused { deniedInSession = true }
+            installSubmitted = false
             if mode == .deploy, client.connectedHost == host, client.deviceBanner == deliveryBanner {
-                installSubmitted = false
-                appendLog("电视明确禁用直接安装，仅切换到用户确认，不再提交静默安装")
+                let why = refused ? "电视禁用直接安装" : (unsupported ? "电视不支持安装会话" : "电视无法打开临时文件")
+                receipt = why
+                appendLog(why + "，仅切换到电视确认界面")
                 if !savedPath.contains("/Download/") {
                     let original = savedPath
                     savedPath = ""
                     guard let dir = await probeWritableDir(manual: true) else {
-                        throw DeliveryError("电视禁用直接安装，且未找到可用的 Download 目录。")
+                        throw DeliveryError(why + "，且未找到可用的 Download 目录。")
                     }
                     let visible = "\(dir)/\(pkg ?? "TVTools")-\(UUID().uuidString.prefix(8)).apk"
                     installPhase = "系统要求电视确认，正在准备可见文件…"
@@ -424,10 +464,15 @@ extension TVViewModel {
                 try await presentInstaller(justChecked: true)
                 return
             }
-            receipt = "系统拒绝直接安装 · 已停止"
+            receipt = refused ? "系统拒绝直接安装 · 已停止" : "电视不支持安装会话"
             installError = savedPath.hasSuffix(".apk") && savedPath.contains("/Download/")
                 ? "可点下方按钮，在电视上确认安装。"
                 : "请点「获取」，选择「在电视上确认安装」。"
+            return
+        }
+        if route == .session && !installSubmitted {
+            receipt = "会话未提交，安装已停止"
+            installError = String(out.prefix(260))
             return
         }
         guard DeliveryPolicy.succeeded(out) else {

@@ -64,6 +64,24 @@ struct DesktopCoreTests {
         require(DeliveryPolicy.denied(locked), "TCL refusal")
         require(!DeliveryPolicy.succeeded(locked + "\nSuccess"), "denial overrides success")
         let tcl = "device::ro.product.model=x32a0;features=shell_v2,cmd,stat_v2;\0"
+        let apk = "/data/local/tmp/app.orchard.tv-ABCDEF.apk"
+        let enabled = "Get install_switch_flag: 1\r\ninstall apk has be enabled from pm by user!\r\n"
+        let refusedFile = enabled + "Error: Unable to open file: \(apk)\r\n"
+        require(DeliveryPolicy.route(.deploy, denied: false, banner: tcl, sdk: 28) == .session, "x32a0 one tap uses a session")
+        require(DeliveryPolicy.route(.deploy, denied: false, banner: "", sdk: 28, preferSession: true) == .session, "TCL one tap uses a session")
+        require(DeliveryPolicy.route(.deploy, denied: true, banner: tcl, sdk: 28, preferSession: true) == .confirm, "respect disabled switch on TCL")
+        require(DeliveryPolicy.route(.fileInstall, denied: false, banner: tcl, sdk: 28, preferSession: true) == .legacy, "explicit file install preserved")
+        require(DeliveryPolicy.route(.deploy, denied: false, banner: tcl, sdk: 19, preferSession: true) == .legacy, "no session before SDK 21")
+        require(DeliveryPolicy.cannotOpen(refusedFile, path: apk), "TCL enabled but unable to open target")
+        require(!DeliveryPolicy.cannotOpen(refusedFile, path: apk + ".apk"), "unrelated path")
+        for bad in ["", enabled, locked + "\n" + refusedFile, refusedFile + "Success", refusedFile + "Failure [INSTALL_FAILED_USER_RESTRICTED]"] {
+            require(!DeliveryPolicy.cannotOpen(bad, path: apk), "no second install for unclear or restricted reply")
+        }
+        require(DeliveryPolicy.sessionID(enabled + "Success: created install session [55]") == 55, "handle TCL prefix")
+        require(DeliveryPolicy.writeSucceeded(enabled + "Success: streamed 3273085 bytes", expected: 3273085), "complete write")
+        require(!DeliveryPolicy.writeSucceeded("Success: streamed 3273084 bytes", expected: 3273085), "short session write")
+        require(!DeliveryPolicy.writeSucceeded("Error: bad\nSuccess", expected: 3273085), "ambiguous write")
+        require(DeliveryPolicy.sessionUnsupported("Failure [无法创建安装会话] Error: unknown command 'install-create'"), "unsupported session")
         require(DeliveryPolicy.route(.direct, denied: false, banner: tcl, sdk: 28) == .stream, "x32a0 advertised stream")
         require(DeliveryPolicy.route(.direct, denied: true, banner: tcl, sdk: 28) == .confirm, "denial only user confirmation")
         require(DeliveryPolicy.route(.save, denied: true, banner: tcl, sdk: 28) == .save, "explicit save never installs")

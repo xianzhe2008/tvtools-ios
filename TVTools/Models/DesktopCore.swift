@@ -164,6 +164,12 @@ enum DeliveryPolicy {
     static func route(_ mode: Mode, denied: Bool, banner: String, sdk: Int, preferSession: Bool = false, preferFile: Bool = false) -> Route {
         if mode == .save { return .save }
         if mode == .confirm || denied { return .confirm }
+        // Some TCL firmware accepts SEND/STAT but its package manager cannot
+        // open even a verified /data/local/tmp file. Use a session from byte 0.
+        let x32 = banner.lowercased().split(separator: ";").contains {
+            $0 == "ro.product.model=x32a0" || $0 == "device::ro.product.model=x32a0"
+        }
+        if mode == .deploy && sdk >= 21 && (preferSession || x32) && !preferFile { return .session }
         if mode == .deploy || mode == .fileInstall || preferFile { return .legacy }
         let fields = banner.replacingOccurrences(of: "\0", with: "").components(separatedBy: ";")
         let cmd = fields.contains { field in
@@ -178,15 +184,42 @@ enum DeliveryPolicy {
     static func sessionID(_ response: String) -> Int? {
         guard !denied(response) else { return nil }
         let lines = DesktopParser.lines(response)
-        guard let line = lines.last, line.hasPrefix("Success: created install session ["),
+        guard !lines.contains(where: { $0.lowercased().hasPrefix("failure") || $0.lowercased().hasPrefix("error") }),
+              let line = lines.last, line.hasPrefix("Success: created install session ["),
               line.hasSuffix("]"), let bracket = line.lastIndex(of: "["),
               let value = Int(line[line.index(after: bracket)...].dropLast()), value > 0, value <= Int32.max else { return nil }
         return value
     }
 
-    static func writeSucceeded(_ reply: String) -> Bool {
-        guard !denied(reply), let line = DesktopParser.lines(reply).last else { return false }
-        return line == "Success" || line.hasPrefix("Success: streamed ")
+    static func writeSucceeded(_ reply: String, expected: Int? = nil) -> Bool {
+        let lines = DesktopParser.lines(reply)
+        guard !denied(reply), let line = lines.last,
+              !lines.contains(where: { $0.lowercased().hasPrefix("failure") || $0.lowercased().hasPrefix("error") })
+        else { return false }
+        if line == "Success" { return true }
+        let parts = line.split(separator: " ")
+        guard parts.count == 4, parts[0] == "Success:", parts[1] == "streamed", parts[3] == "bytes",
+              let count = Int(parts[2]), count > 0 else { return false }
+        return expected == nil || count == expected
+    }
+
+    // Only a definitive open error naming THIS file is safe to act on.
+    // A missing/ambiguous result may mean the installation already ran.
+    static func cannotOpen(_ reply: String, path: String) -> Bool {
+        guard !denied(reply), path.hasPrefix("/"), path.hasSuffix(".apk") else { return false }
+        let lines = DesktopParser.lines(reply)
+        guard !lines.contains(where: {
+            let text = $0.lowercased()
+            return text.contains("success") || text.contains("install_failed") ||
+                text.contains("securityexception") || text.contains("permission denial") || text.contains("restricted")
+        }) else { return false }
+        return lines.contains("Error: Unable to open file: \(path)")
+    }
+
+    static func sessionUnsupported(_ reply: String) -> Bool {
+        let s = reply.lowercased()
+        return ["unknown command: install-create", "unknown command: install-write",
+                "unknown command 'install-create'", "unknown command 'install-write'"].contains { s.contains($0) }
     }
 
     static func mediaFileID(_ reply: String) -> Int? {

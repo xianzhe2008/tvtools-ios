@@ -1,4 +1,4 @@
-"""Run the Swift ADB client against a loopback fixture that resets two connections."""
+"""Run the Swift ADB client against a loopback fixture that resets connections and emulates a TCL package installer."""
 import socket
 import struct
 import subprocess
@@ -13,6 +13,9 @@ checks = []
 def serve(sock, step):
     stream = bytearray()
     received = bytearray()
+    writing = None
+    contents = bytearray()
+    prefix = b'Get install_switch_flag: 1\r\ninstall apk has be enabled from pm by user!\r\n'
     with sock.accept()[0] as conn:
         conn.settimeout(8)
         while True:
@@ -34,16 +37,51 @@ def serve(sock, step):
                     reply = b'70001\r\n' if b'statonly.apk' in payload else b'stat: unsupported %s (SDK 28)\r\n'
                 elif payload.startswith(b'shell:wc '):
                     reply = b' 70001\r\n' if b'wc.apk' in payload else b'\r\n'
+                elif payload == b'shell:pm install-create -r -S 70001\0':
+                    seq = requests.count(payload)
+                    assert seq <= 4
+                    if seq == 3:
+                        reply = b'Get install_switch_flag: 0\ninstall apk has be disabled from pm by system default!\n'
+                    else:
+                        reply = prefix + f'Success: created install session [{seq}]\n'.encode()
+                elif payload.startswith(b'exec:pm install-write '):
+                    assert payload == f'exec:pm install-write -S 70001 {seq} base.apk -\0'.encode()
+                    assert seq in (1, 2, 4) and writing is None
+                    writing = local
+                    contents.clear()
+                    continue
+                elif payload == b'shell:pm install-abandon 2\0':
+                    assert seq == 2
+                    reply = b'Success\n'
+                elif payload == b'shell:pm install-commit 1\0':
+                    assert seq == 1 and contents == data
+                    reply = prefix + b'Success\n'
+                elif payload == b'shell:pm install-commit 4\0':
+                    assert step == 2 and seq == 4 and contents == data
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                    return
                 elif payload.startswith(b'shell:pm install '):
                     assert step == 1
                     conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
                     return
                 else:
-                    assert step == 2 and payload == b'shell:pm path com.example.test\0'
+                    assert step in (2, 3) and payload == b'shell:pm path com.example.test\0'
                     reply = b'package:/data/app/com.example.test/base.apk\n'
                 send(conn, WRTE, 7, local, reply)
                 send(conn, CLSE, 7, local)
             elif op == WRTE:
+                if writing is not None:
+                    assert local == writing
+                    contents += payload
+                    assert len(contents) <= len(data)
+                    send(conn, OKAY, 7, local)
+                    if len(contents) == len(data):
+                        assert contents == data
+                        reported = 70000 if seq == 2 else 70001
+                        send(conn, WRTE, 7, local, prefix + f'Success: streamed {reported} bytes\n'.encode())
+                        send(conn, CLSE, 7, local)
+                        writing = None
+                    continue
                 stream += payload
                 if step == 0 and len(stream) > 3000:
                     conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
@@ -89,7 +127,7 @@ def serve(sock, step):
                     else:
                         assert kind == b'SEND'
                     del stream[:8+length]
-            elif op == CLSE and step == 2:
+            elif op == CLSE and step == 3:
                 return
             else:
                 assert op in (CLSE, OKAY)
@@ -103,12 +141,15 @@ if __name__ == '__main__':
         listener.settimeout(12)
         child = subprocess.Popen([sys.argv[1],str(listener.getsockname()[1]),str(path)])
         try:
-            for step in range(3):
+            for step in range(4):
                 serve(listener,step)
             assert child.wait(timeout=10) == 0
             assert checks.count(b"/data/local/tmp/short.apk") == 2
             assert not any(b"fixture.apk" in q and b"pm install" not in q for q in requests)
             assert sum(r.startswith(b'shell:pm install ') for r in requests) == 1
+            assert [r for r in requests if b'install-commit' in r] == [b'shell:pm install-commit 1\0', b'shell:pm install-commit 4\0']
+            assert requests.count(b'shell:pm install-abandon 2\0') == 1
+            assert requests[-1] == b'shell:pm path com.example.test\0'
             print('PASS: negotiated frames, transfer retry, install exactly once, read-only verification')
         finally:
             if child.poll() is None:
