@@ -1,0 +1,65 @@
+name: TVTools V4.2.2 Build
+on:
+  push:
+    branches: ['rewrite/tvdesktop-v4']
+    paths: ['tvtools-ios-v4.2.2-full-source.zip', '.github/workflows/build-v422-bootstrap.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: tvtools-v4-build
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/rewrite/tvdesktop-v4'
+    runs-on: macos-26-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import reviewed source archive into V4 branch
+        run: |
+          set -euo pipefail
+          echo "d40b92da5a77fa6bb0e4454a2b05d289f651cac536d258ce57e7ea4aa3e78ee6  tvtools-ios-v4.2.2-full-source.zip" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/tvtools-v4"
+          unzip -q tvtools-ios-v4.2.2-full-source.zip -d "$RUNNER_TEMP/tvtools-v4"
+          rsync -a --exclude='.github/' --exclude='.git/' "$RUNNER_TEMP/tvtools-v4/tvtools-ios/" ./
+          git add TVTools Tools Tests .gitignore README.md VALIDATION.md project.yml
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'Import TVTools 4.2.2 rewritten source'
+            git push origin HEAD:refs/heads/rewrite/tvdesktop-v4
+          fi
+      - name: Install XcodeGen
+        run: |
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+          sudo cp /tmp/xcodegen-dist/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          xcodegen generate
+      - name: Test desktop core
+        run: bash Tools/test-desktop-core.sh
+      - name: Test fake ADB fixtures
+        run: python3 -m unittest discover -s Tests -p 'test_*.py' -v
+      - name: Build iOS release binary
+        run: |
+          set -o pipefail
+          xcodebuild -project TVTools.xcodeproj -scheme TVTools -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: Package and verify unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find build/Build/Products -name TVTools.app -type d | head -n 1)"
+          test -n "$APP_PATH"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")"
+          test "$VERSION" = '4.2.2'
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -X -q -r TVTools-v4.2.2-unsigned.ipa Payload
+          unzip -t TVTools-v4.2.2-unsigned.ipa
+          shasum -a 256 TVTools-v4.2.2-unsigned.ipa
+      - name: Upload verified IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TVTools-v4.2.2-unsigned
+          path: TVTools-v4.2.2-unsigned.ipa
+          if-no-files-found: error
+
