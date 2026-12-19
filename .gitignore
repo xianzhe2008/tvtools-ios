@@ -3,3 +3,7 @@ Payload/
 *.ipa
 TVTools.xcodeproj/
 .DS_Store
+
+build-sim/
+__pycache__/
+*.pyc

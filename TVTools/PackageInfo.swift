@@ -8,6 +8,7 @@ struct PackageMeta {
 /// 常见电视预装包名对照（中文名 + 删除建议）。未收录的包名按规则推断。
 enum PackageInfo {
     static let table: [String: PackageMeta] = [
+        "com.gathin.tvhome": .init(name: "TV Desktop 简洁桌面", advice: "不要动"),
         "android": .init(name: "安卓系统框架", advice: "不要动"),
         "android.autoinstalls.config.hisense.xiaoyushan": .init(name: "出厂预装配置", advice: "可删"),
         "android.ext.services": .init(name: "安卓扩展服务", advice: "不要动"),

@@ -1,0 +1,52 @@
+import Foundation
+
+@main
+struct DesktopCoreTests {
+    static func require(_ condition: @autoclosure () -> Bool, _ description: String) {
+        if !condition() { fatalError("FAIL: \(description)") }
+        print("PASS: \(description)")
+    }
+
+    static func main() async {
+        let factory = HomeComponent("com.vendor.launcher/.Main")!
+        let official = HomeComponent("com.gathin.tvhome/.MainActivity")!
+        require(factory == HomeComponent("com.vendor.launcher/com.vendor.launcher.Main"), "canonical component")
+        require(HomeComponent("android/com.android.internal.app.ResolverActivity") == nil, "framework resolver excluded")
+        require(HomeComponent("com.fake/.ChooserActivity") == nil, "chooser excluded")
+        require(HomeComponent("Error: com.foo/.Main") == nil, "error output rejected")
+        require(HomeComponent("com.foo/.Main;reboot") == nil, "shell injection rejected")
+        require(!AndroidIdentifier.validPackage("com.foo;reboot"), "package shell injection rejected")
+        require(DesktopParser.query("No activities found") == [], "known empty result")
+        require(DesktopParser.query("Unknown command: query-activities") == nil, "unsupported query is unknown")
+        require(DesktopParser.query("2 activities found:\nActivity #0:\n  priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n  com.vendor.launcher/.Main\nActivity #1:\n  com.gathin.tvhome/.MainActivity") == [official, factory], "modern brief query")
+        require(DesktopParser.query("2 activities found:\ncom.vendor.launcher/.Main") == nil, "truncated count rejected")
+        require(DesktopParser.query("com.vendor.launcher/.Main\nError: something") == nil, "mixed output rejected")
+        require(DesktopParser.resolved("priority=0 preferredOrder=0\ncom.vendor.launcher/.Main") == factory, "resolve metadata supported")
+        require(DesktopParser.resolved("com.vendor.launcher/.Main\ncom.gathin.tvhome/.MainActivity") == nil, "ambiguous resolution rejected")
+        require(DesktopParser.resolved("android/com.android.internal.app.ResolverActivity") == nil, "no default when chooser shown")
+        require(DesktopParser.packages("package:com.foo\npackage:com.foobar") == Set(["com.foo", "com.foobar"]), "exact package identifiers")
+        require(DesktopParser.packages("package:com.foo\nPermission denied") == nil, "partial package list rejected")
+        require(DesktopParser.packages("") == nil, "empty package list is unknown")
+        require(DesktopParser.foreground("mResumedActivity: ActivityRecord{abc u0 com.vendor.launcher/.Main t5}") == factory, "legacy foreground")
+        require(DesktopParser.foreground("topResumedActivity=ActivityRecord{abc u0 com.gathin.tvhome/.MainActivity t3}") == official, "modern foreground")
+        require(DesktopParser.foreground("Error: com.gathin.tvhome/.MainActivity") == nil, "non-foreground log rejected")
+        let legacy = await DesktopService.inspect { command in
+            if command.hasPrefix("cmd package") { return "Unknown command" }
+            if command.hasPrefix("pm query-activities") { return "com.vendor.launcher/.Main\ncom.gathin.tvhome/.MainActivity" }
+            if command.hasPrefix("pm resolve-activity") { return "com.vendor.launcher/.Main" }
+            if command == "pm list packages -s" { return "package:com.vendor.launcher" }
+            if command == "pm list packages -e" { return "package:com.vendor.launcher\npackage:com.gathin.tvhome" }
+            fatalError("Unexpected command: \(command)")
+        }
+        require(legacy.querySupported && legacy.current == factory, "legacy pm fallback")
+        require(legacy.protectedPackages == Set([factory.package, official.package]), "all HOME packages protected")
+        require(legacy.isSystem(factory) == true && legacy.isSystem(official) == false, "system package classification")
+        require(legacy.isEnabled(official) == true, "enabled state")
+        require(legacy.canChangeApps, "confirmed query allows non-protected changes")
+        let unknown = await DesktopService.inspect { _ in "permission denied" }
+        require(!unknown.querySupported && unknown.current == nil && !unknown.canChangeApps, "unknown firmware fails closed")
+        require(unknown.isEnabled(factory) == nil && unknown.isSystem(factory) == nil, "unknown remains unknown")
+        require(TVDesktopRelease.sha256.count == 64 && TVDesktopRelease.bytes == 436858, "pinned release metadata")
+        print("DesktopCoreTests PASS")
+    }
+}

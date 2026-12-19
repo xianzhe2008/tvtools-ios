@@ -1,31 +1,70 @@
-# TV桌面工具 iOS版
+# TV 桌面工具 iOS 4.0.0 · TV Desktop 整合版
 
-**用 iPhone 给国产电视换干净桌面。** 开发者：贤哲
-
-家里电视广告多、桌面臃肿，手边只有 iPhone？这个工具通过局域网 ADB 直连电视，把换桌面、删预装、装应用这些电脑活全干了。
-
-## 下载
-最新版未签名 IPA：https://xianzhe2008.github.io/tv/
-需自签安装（全能签、SideStore 等），部署目标 iOS 18.0，免费签名 7 天续签一次。
+以 xianzhe2008/tvtools-ios 的既有 SwiftUI / ADB 工程为基础重构。原有应用标识、图标、赞赏图和底层 ADB 协议（RSA 授权、Shell、Sync、流式安装、截图、按键队列）保留。iOS 18+，使用 Xcode 26 SDK 构建，iOS 26 使用原生标签栏，旧版使用已有兼容标签栏。
 
 ## 功能
-- 自动扫描局域网找电视，识别品牌、型号、安卓版本、当前桌面
-- 应用管理：371 条预装应用带中文名，标好能删 / 谨慎 / 别动，停用、卸载、恢复、批量清理
-- 一键安装 Aerial 干净桌面并设为默认，另有 Halo、Quiet TV 等 10 个桌面可选，一键还原原厂桌面
-- 云端应用库、游戏厅，下载推送到电视安装
-- 手机遥控器：方向、确认、返回、音量、亮度、息屏、信号源、定时息屏
-- 文字/链接推送到电视、电视截图、存储详情、清理缓存、应用清单导出、快捷命令库
 
-## 界面
-SwiftUI 玻璃质感标签栏，底部导航长按滑动跟手，影院深色底加极光光晕。
+- **连接**：局域网扫描、手动填写 IP、ADB TCP 5555 授权、品牌/型号/系统/存储识别。
+- **应用**：包列表、搜索、中文包名、启动、停用/启用、用户级卸载/恢复、批量清理、导出、本地 APK 传输；新增手机端常用应用快捷网格，隐藏/恢复仅影响手机快捷入口。
+- **桌面**：集成 [zzusec/tv-desktop](https://github.com/zzusec/tv-desktop) 的固定发布包；下载、长度与 SHA-256 校验；HOME 候选、默认解析、前台预览、主页键实测和原厂桌面恢复指引。原云端桌面/应用/游戏厅清单继续提供，标注其来源且没有发布方校验值。
+- **遥控**：方向、确认、返回、主页、菜单、电源、音量、输入源、设置、网络设置、截图、文字/链接推送、亮度、睡眠定时。具体指令是否支持由电视固件决定。
+- **更多**：Shell 命令、收藏、存储、缓存清理、设备设置、日志。高级 Shell 是显式用户输入，不受普通应用管理的桌面保护规则约束。
 
-## 怎么用
-1. 电视和 iPhone 连同一个 Wi-Fi
-2. 电视打开网络调试（ADB），App 里有小米、TCL、海信等分品牌开启教程
-3. App 里扫描连接，电视弹授权点允许
-4. 去“桌面”页一键安装 Aerial，或去“应用”页清理预装
+## 桌面安装及回退
 
-## 提醒
-删预装前看清标签，别动原厂桌面，删错可能黑屏。仅无线调试 TLS 的电视暂不支持。用完记得关电视的网络调试。
+1. 在自己的 Android TV 上开启网络 ADB 调试并授权手机；在连接页确认设备。
+2. 桌面页刷新 HOME 候选，确认原厂桌面可用。不要删除原厂桌面。
+3. 点击安装官方 TV Desktop，确认下载。固定下载版本为上游 `v2.5-tv.1`、包名 `com.gathin.tvhome`、APK 内版本 2.5 / versionCode 6。
+4. 校验文件的官方 SHA-256 和大小（436858 字节）后才传输。APK 使用上游调试证书；签名冲突时不能覆盖安装，不要为此卸载唯一可用桌面。
+5. 点击预览；老固件不支持 HOME 查询时，可使用上游 README 记录的专项启动入口（已安装且启用才启动），并观察电视。预览不会改变默认 HOME。
+6. 在电视的设置 → 应用/默认应用 → 主页应用中手动选择，按主页键实测。各品牌菜单不同、部分电视不支持第三方 HOME。
+7. 恢复原厂桌面：通过电视设置选择原厂主页应用；若已停用，核实原厂包身份后在应用页点启用。不能判断 HOME 时，普通应用页停用、卸载、清除与批量操作会保守拒绝。不要绕过这些限制批量操作系统应用。
+8. 用完关闭电视网络调试。
 
-觉得好用，App 里“更多”页有赞赏通道，感谢支持。开发者：贤哲
+TV Desktop 声明 Android 4.4/API 19 编译兼容，上游在 Sony BRAVIA 4K 2015 / Android 7 做过实测；本 iOS 整合版本并未逐台验证。Tizen、webOS、仅支持 ADB TLS 配对的设备不支持原 TCP ADB 流程。TCL 等明确禁止静默安装时停止 PM 安装命令，仅调起电视系统安装器，由用户手动确认。
+
+## 构建
+
+需要 macOS、Xcode 26、XcodeGen（`brew install xcodegen`）。
+
+```bash
+xcodegen generate
+bash Tools/test-desktop-core.sh
+python3 -m unittest discover -s Tests -p 'test_*.py' -v
+xcodebuild -project TVTools.xcodeproj -scheme TVTools \
+  -configuration Release -sdk iphoneos -derivedDataPath build \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+```
+
+XcodeGen 从 `project.yml` 生成 `TVTools.xcodeproj` 和 `TVTools/Info.plist`。使用 Xcode 打开工程，在 Signing & Capabilities 设置自己的 Apple 开发者签名后可安装真机。如果无签名，GitHub Actions 会打包 unsigned IPA，需用户自行签名。
+
+GitHub Actions 在 PR、main push 或手动运行时执行桌面 Swift 单元测试、Python 假 ADB 测试、模拟器自测和无签名 IPA 构建。只有 main 上的非 PR 运行且测试成功才发布 Release。
+
+## 源码结构
+
+```
+TVTools/
+  ADBClient.swift, ADBKey.swift   # 原 ADB 协议/密钥，未改
+  ContentView.swift             # 五页导航、确认弹窗
+  Models/
+    DesktopCore.swift           # 纯 Foundation：HOME 组件、解析、查询、发布元数据
+    TVViewModel.swift           # 共享状态、连接、扫描
+    TVViewModel+Apps.swift      # 包管理与保护
+    TVViewModel+Desktop.swift   # HOME 预览、验证、手动还原
+    TVViewModel+Install.swift   # 下载、校验、传输、安装兼容
+    TVViewModel+Remote.swift    # 遥控、截图
+    TVViewModel+Maintenance.swift
+    LogStore.swift
+  Services/APKDownloader.swift
+  UI/                           # 分页 SwiftUI 与共享组件
+Tests/                          # 纯 Swift 解析测试与 Python 假 ADB 测试
+Tools/                          # CI 仿真与测试脚本
+```
+
+## 来源及许可
+
+上游 [TV Desktop](https://github.com/zzusec/tv-desktop) 基于 [Gathin23/CleanYourTV](https://github.com/Gathin23/cleanyourtv)，MIT；字体采用独立 SIL OFL。本工程只参考简洁网格、快捷入口和安全预览设计，并从上游 Release 直接下载经固定 SHA-256 验证的 APK，不包含上游 APK、Android 源码、图标、字体或截图。上游 [发布说明](https://github.com/zzusec/tv-desktop/releases/tag/v2.5-tv.1) 含签名与兼容性注意事项。
+
+## 验证边界
+
+本次代码交付环境为 Linux，无 Swift 编译器、Xcode、模拟器或实际电视。Python 测试及结构检查可以本地完成；Swift 测试、iOS 编译与真机 ADB/install/HOME/遥控仍须按 CI 与 `VALIDATION.md` 验证。本源码不宣称已产生可安装 IPA。
