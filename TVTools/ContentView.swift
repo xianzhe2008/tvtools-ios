@@ -143,9 +143,9 @@ final class TVViewModel: ObservableObject {
                 if connected {
                     self.isConnected = true
                     self.status = "已连接 \(self.ipAddress):5555"
-                } else if !self.isBusy {
+                } else {
                     self.isConnected = false
-                    self.status = "连接已断开，点任意功能会自动重连"
+                    if !self.isBusy { self.status = "连接已断开，点任意功能会自动重连" }
                 }
             }
         }
@@ -824,7 +824,10 @@ final class TVViewModel: ObservableObject {
         appendLog("HOME 入口组件：\(components.isEmpty ? "(查询无本包组件)" : Array(Set(components)).joined(separator: ", "))；dumpsys 声明 HOME=\(dumpHasHome ? "是" : "否")")
         let ver = dump.split(separator: "\n").first { $0.contains("versionName") }?.trimmingCharacters(in: .whitespaces) ?? ""
         if !ver.isEmpty { appendLog("已装版本：\(ver)") }
-        if hasHome {
+        if !path.contains("package:") {
+            desktopNextStep = "⚠ 核对：电视上没查到这个包（可能没装上或查询失败），先看上方安装日志，不要设默认桌面。"
+            appendLog("桌面核对未通过：pm path 无结果，不下已装好结论")
+        } else if hasHome {
             desktopNextStep = "✅ 已装好，且有 HOME 入口。下一步在电视上手动设默认桌面：遥控进 设置 → 应用/默认应用 → 桌面（主页应用）→ 选这个桌面并确认；设完按遥控主页键验证。原厂桌面保留别删，留退路。"
             appendLog("请在电视系统设置/默认应用界面由你本人选择该桌面并确认；本工具不自动改默认桌面。原厂桌面保留，不要删除。")
         } else if pkg.hasPrefix("app.orchard.tv") || pkg.hasPrefix("app.halotv.launcher") {
@@ -946,6 +949,7 @@ final class TVViewModel: ObservableObject {
                 installError = "失败：\(error.localizedDescription)。\(failureAdvice(error))"
                 appendLog("云端安装失败: \(error.localizedDescription)\n下一步：\(failureAdvice(error))")
             }
+            isDownloading = false; downloader = nil
             isBusy = false; clearTransferProgress()
             if installError.isEmpty { installPhase = "" }
         }
@@ -1182,7 +1186,7 @@ final class TVViewModel: ObservableObject {
                     for c in dumpComps where !candidates.contains(c) {
                         // 显式组件再向解析器确认一次导出状态，确认到才加入候选
                         let check = await resolve("确认导出 \(c)", "cmd package query-activities --brief -n \(shellQuote(c)) 2>/dev/null")
-                        if check.contains(where: { $0.hasPrefix(pkg + "/") }) {
+                        if check.contains(c) {
                             addCandidates([c], "dumpsys+解析器确认")
                         } else {
                             appendLog("跳过 \(c)：dumpsys 有声明但解析器未返回，未确认导出，不硬启动")
@@ -1615,17 +1619,25 @@ struct ContentView: View {
         ZStack {
             // 静态背景不随业务状态重绘（共享渲染、只在需要时绘制）
             AuroraBackground().equatable()
-            VStack(spacing: 0) {
-                header
-                ZStack {
-                    page(0) { connectTab }
-                    page(1) { appsTab }
-                    page(2) { desktopTab }
-                    page(3) { remoteTab }
-                    page(4) { moreTab }
+            // 液态玻璃底栏：iOS 26+ 用系统原生 TabView（真 Liquid Glass，
+            // 长按滑动透镜与系统/Muse 同款，GPU 渲染不掉帧）；
+            // iOS 18 用自绘回退栏。研究依据 Apple HIG 与开源 LiquidGlass 实现：
+            // 玻璃只在导航层、GlassEffectContainer 分组、regular 变体保文字可读。
+            if #available(iOS 26.0, *) {
+                nativeTabView
+            } else {
+                VStack(spacing: 0) {
+                    header
+                    ZStack {
+                        page(0) { connectTab }
+                        page(1) { appsTab }
+                        page(2) { desktopTab }
+                        page(3) { remoteTab }
+                        page(4) { moreTab }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    tabBar
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                tabBar
             }
             if showLaunch {
                 LaunchArcView(reduceMotion: reduceMotion) { showLaunch = false }
@@ -1726,6 +1738,28 @@ struct ContentView: View {
     var tabBar: some View {
         LiquidTabBar(tab: $tab) { i in
             if i == 2 && vm.catalog.isEmpty { vm.loadCatalog(channel: "desktop", title: "云端桌面") }
+        }
+    }
+
+    @available(iOS 26.0, *)
+    var nativeTabView: some View {
+        TabView(selection: $tab) {
+            Tab("连接", systemImage: "tv", value: 0) { tabPage { connectTab } }
+            Tab("应用", systemImage: "square.grid.2x2.fill", value: 1) { tabPage { appsTab } }
+            Tab("桌面", systemImage: "house.fill", value: 2) { tabPage { desktopTab } }
+            Tab("遥控", systemImage: "appletvremote.gen4.fill", value: 3) { tabPage { remoteTab } }
+            Tab("更多", systemImage: "ellipsis", value: 4) { tabPage { moreTab } }
+        }
+        .tint(.cyan)
+        .onChange(of: tab) { _, i in
+            if i == 2 && vm.catalog.isEmpty { vm.loadCatalog(channel: "desktop", title: "云端桌面") }
+        }
+    }
+
+    func tabPage<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            header
+            content().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -2321,6 +2355,7 @@ struct ContentView: View {
     var moreTab: some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 16) {
+                if !vm.installPhase.isEmpty || !vm.installError.isEmpty { installProgressCard }
                 panel {
                     SectionHeader(title: "Shell 命令", subtitle: "高级玩家通道")
                     GlassField(placeholder: "如 getprop ro.product.model", text: $vm.command, symbol: "terminal.fill")
@@ -2435,7 +2470,7 @@ struct ContentView: View {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 3.4.8 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 3.5.0 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }
