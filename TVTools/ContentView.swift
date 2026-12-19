@@ -91,10 +91,13 @@ final class TVViewModel: ObservableObject {
     @Published var progressSentBytes: Int64 = 0
     @Published var progressTotalBytes: Int64 = 0
     @Published var installError = ""
+    /// 安装成功后自动核对 HOME 的下一步（上屏常驻卡，不只写日志）
+    @Published var desktopNextStep = ""
     private var installTask: Task<Void, Never>?
     private var downloader: APKDownloader?
     @Published var isDownloading = false
     private var progressGeneration = 0
+    private var lastProgressUI = Date.distantPast
     @Published var pushText = ""
     @Published var pushLink = ""
     @Published var brightness: Double = 160
@@ -532,6 +535,11 @@ final class TVViewModel: ObservableObject {
     }
     func updateProgress(sentBytes: Int64, totalBytes: Int64, generation: Int) {
         guard generation == progressGeneration else { return }
+        // 进度回调节流：传输分片很密，逐片刷 @Published 会拖卡主线程；
+        // 120ms 合并一次，传完（sent==total）必刷，最终百分比准确。
+        let now = Date()
+        if sentBytes < totalBytes, now.timeIntervalSince(lastProgressUI) < 0.12 { return }
+        lastProgressUI = now
         let total = max(totalBytes, 0)
         let sent = min(max(sentBytes, 0), total)
         progressSentBytes = sent
@@ -817,10 +825,13 @@ final class TVViewModel: ObservableObject {
         let ver = dump.split(separator: "\n").first { $0.contains("versionName") }?.trimmingCharacters(in: .whitespaces) ?? ""
         if !ver.isEmpty { appendLog("已装版本：\(ver)") }
         if hasHome {
+            desktopNextStep = "✅ 已装好，且有 HOME 入口。下一步在电视上手动设默认桌面：遥控进 设置 → 应用/默认应用 → 桌面（主页应用）→ 选这个桌面并确认；设完按遥控主页键验证。原厂桌面保留别删，留退路。"
             appendLog("请在电视系统设置/默认应用界面由你本人选择该桌面并确认；本工具不自动改默认桌面。原厂桌面保留，不要删除。")
-        } else if pkg.hasPrefix("app.orchard.tv") {
-            appendLog("该包多路核对均无 HOME 入口：装到的应是 Aerial guard 版（不声明 HOME，靠无障碍守护接管，专为 TCL 等拒绝第三方桌面的固件）。它不能在系统里设为默认桌面；可在电视设置→无障碍里手动开启它的守护服务，或改装清单里标 standard/标准版的桌面。普通 MainActivity 不等于 HOME。")
+        } else if pkg.hasPrefix("app.orchard.tv") || pkg.hasPrefix("app.halotv.launcher") {
+            desktopNextStep = "⚠ 装到的是守护版：没有 HOME 入口，不能在系统里设为默认桌面。在电视上手动开守护：①遥控按主页，进 设置 ②找「无障碍」③找到这个桌面的守护服务并开启 ④按主页键看它是否接管。找不到「无障碍」菜单，说明这台固件不开放守护，改装清单里标「标准版 · 有 HOME」的条目。原厂桌面保留别删。"
+            appendLog("该包多路核对均无 HOME 入口：装到的应是 guard 守护版（不声明 HOME，靠无障碍守护接管，专为 TCL 等拒绝第三方桌面的固件）。它不能在系统里设为默认桌面；按桌面页上屏步骤在电视设置→无障碍里手动开启守护服务，或改装清单里标 standard/标准版的桌面。普通 MainActivity 不等于 HOME。")
         } else {
+            desktopNextStep = "⚠ 这个包没有 HOME 入口，不能当桌面用。改装清单里标「标准版 · 有 HOME」的桌面条目。"
             appendLog("该包多路核对均无 HOME 入口，不能当作桌面；请改装清单里带 HOME 入口的桌面条目。普通 MainActivity 不等于 HOME。")
         }
         await loadDeviceInfo()
@@ -843,14 +854,22 @@ final class TVViewModel: ObservableObject {
                     throw NSError(domain: "TVTools", code: -4,
                                   userInfo: [NSLocalizedDescriptionKey: "清单为空或格式不对"])
                 }
-                catalog = apps.filter { !(($0["pkg"] as? String) ?? "").isEmpty && !(($0["apk"] as? String) ?? "").isEmpty }.map { a in
-                    CatalogApp(name: a["name"] as? String ?? "?",
+                let parsed = apps.filter { !(($0["pkg"] as? String) ?? "").isEmpty && !(($0["apk"] as? String) ?? "").isEmpty }.map { a in
+                    CatalogApp(catalogID: a["id"] as? String ?? "",
+                               tag: a["tag"] as? String ?? "",
+                               name: a["name"] as? String ?? "?",
                                package: a["pkg"] as? String ?? "",
                                version: a["ver"] as? String ?? "",
                                url: "\(Self.cloudBase)\(channel)/\(a["apk"] as? String ?? "")?sharecode=\(Self.shareCode)",
                                desc: a["desc"] as? String ?? "")
                 }
-                appendLog("\(title)共 \(catalog.count) 条")
+                // 标准版（有 HOME）排前默认推荐，守护版（无 HOME）排后；同组保持清单原序
+                catalog = parsed.enumerated().sorted { l, r in
+                    let lr = l.element.isGuard ? 1 : 0, rr = r.element.isGuard ? 1 : 0
+                    return lr != rr ? lr < rr : l.offset < r.offset
+                }.map(\.element)
+                let guardCount = catalog.filter(\.isGuard).count
+                appendLog("\(title)共 \(catalog.count) 条\(guardCount > 0 ? "（守护版 \(guardCount) 条已排后，优先装标准版）" : "")")
             } catch {
                 installError = "清单拉取失败：\(error.localizedDescription)"
                 appendLog("清单拉取失败: \(error.localizedDescription)")
@@ -862,6 +881,7 @@ final class TVViewModel: ObservableObject {
         guard !isBusy else { installError = "已有任务在进行，等它完成或先取消。"; return }
         isBusy = true
         installError = ""
+        desktopNextStep = ""
         installPhase = "正在下载 \(app.name)…"
         appendLog("下载 \(app.name) …")
         installTask = Task {
@@ -872,6 +892,10 @@ final class TVViewModel: ObservableObject {
                 dl.onProgress = { [weak self] written, expected in
                     Task { @MainActor in
                         guard let self else { return }
+                        let now = Date()
+                        if expected <= 0 || written < expected,
+                           now.timeIntervalSince(self.lastProgressUI) < 0.12 { return }
+                        self.lastProgressUI = now
                         self.progressSentBytes = written
                         self.progressTotalBytes = expected > 0 ? expected : 0
                         self.progress = expected > 0 ? Double(written) / Double(expected) : 0
@@ -1256,7 +1280,7 @@ enum DS {
     }
 }
 
-struct AuroraBackground: View {
+struct AuroraBackground: View, Equatable {
     // 静态极光：旧版 MeshGradient 9 秒循环漂移让 GPU 一直满载重绘，是卡顿源之一
     var body: some View {
         ZStack {
@@ -1441,8 +1465,11 @@ struct LiquidTabBar: View {
     @State private var stretch: CGFloat = 1
     @State private var lastDragX: CGFloat? = nil
     @State private var lastDragTime: Date? = nil
-    private let pad: CGFloat = 6
-    private let barHeight: CGFloat = 62
+    private let pad: CGFloat = 8
+    private let barHeight: CGFloat = 78
+    // 震动发生器复用，不在每次手势事件里新建
+    private static let impact = UIImpactFeedbackGenerator(style: .medium)
+    private static let selection = UISelectionFeedbackGenerator()
     private var pressing: Bool { dragCenterX != nil && !reduceMotion }
 
     var body: some View {
@@ -1454,23 +1481,23 @@ struct LiquidTabBar: View {
             let lastCenter = pad + itemW * (CGFloat(items.count) - 0.5)
             let lensCenter = dragCenterX.map { min(max($0, firstCenter), lastCenter) } ?? restCenter
             let lensW = (itemW - 2) * (pressing ? stretch : 1)
-            let lensH = pressing ? (barHeight - 6) * 1.16 : barHeight - 10
+            let lensH = pressing ? (barHeight - 4) * 1.30 : barHeight - 12
             ZStack(alignment: .leading) {
                 // 栏体
                 Capsule()
                     .fill(.ultraThinMaterial)
                     .background(Color(red: 0.05, green: 0.06, blue: 0.12).opacity(0.55), in: Capsule())
                     .overlay(Capsule().stroke(
-                        LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.08), .white.opacity(0.18)],
-                                       startPoint: .top, endPoint: .bottom), lineWidth: 0.8))
-                    .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                        LinearGradient(colors: [.white.opacity(0.45), .white.opacity(0.10), .white.opacity(0.24)],
+                                       startPoint: .top, endPoint: .bottom), lineWidth: 1.0))
+                    .shadow(color: .black.opacity(0.42), radius: 20, y: 9)
                     .frame(width: geo.size.width, height: barHeight)
                 // 图标文字层：固定尺寸，永不缩放/拉伸
                 HStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.offset) { i, item in
-                        VStack(spacing: 2.5) {
-                            Image(systemName: item.1).font(.system(size: 20, weight: .semibold))
-                            Text(item.0).font(.system(size: 11, weight: active == i ? .semibold : .medium))
+                        VStack(spacing: 4) {
+                            Image(systemName: item.1).font(.system(size: 26, weight: .semibold))
+                            Text(item.0).font(.system(size: 13, weight: active == i ? .bold : .medium))
                         }
                         .foregroundStyle(active == i ? .white : .white.opacity(0.62))
                         .frame(width: itemW, height: barHeight)
@@ -1483,13 +1510,14 @@ struct LiquidTabBar: View {
                 // 液态玻璃透镜层：罩在图标之上，长按凸起溢出栏高，滑动横向拉伸
                 lens
                     .frame(width: lensW, height: lensH)
-                    .offset(x: lensCenter - lensW / 2, y: pressing ? -2 : 0)
+                    .offset(x: lensCenter - lensW / 2, y: pressing ? -7 : 0)
+                    // 只在交互时绘制：拖动中透镜直接跟手（无弹簧追赶、无常驻动画），
+                    // 松手才弹簧落位；常态零动画、零重绘。
+                    .animation(pressing ? nil
+                               : (reduceMotion ? .easeOut(duration: 0.15)
+                                  : .spring(response: 0.34, dampingFraction: 0.72)), value: lensCenter)
                     .animation(reduceMotion ? .easeOut(duration: 0.15)
-                               : .spring(response: 0.30, dampingFraction: 0.76), value: lensCenter)
-                    .animation(reduceMotion ? .easeOut(duration: 0.15)
-                               : .spring(response: 0.34, dampingFraction: 0.70), value: lensH)
-                    .animation(reduceMotion ? .easeOut(duration: 0.15)
-                               : .spring(response: 0.28, dampingFraction: 0.78), value: lensW)
+                               : .spring(response: 0.34, dampingFraction: 0.70), value: pressing)
                     .allowsHitTesting(false)
             }
             .frame(width: geo.size.width, height: barHeight)
@@ -1499,21 +1527,27 @@ struct LiquidTabBar: View {
                     .onChanged { value in
                         let idx = index(at: value.location.x, itemW: itemW)
                         if dragCenterX == nil {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            Self.impact.prepare()
+                            Self.impact.impactOccurred(intensity: 0.8)
                         } else if dragIndex != idx {
-                            UISelectionFeedbackGenerator().selectionChanged()
+                            Self.selection.selectionChanged()
                         }
-                        // 滑动速度 → 横向拉伸量（只拉透镜，不动图标）
+                        // 滑动速度 → 横向拉伸量（只拉透镜，不动图标）；
+                        // 拉伸量量化、位移太小不写状态，减少手势中重绘次数
                         let now = Date()
                         if let lx = lastDragX, let lt = lastDragTime {
                             let dt = max(now.timeIntervalSince(lt), 0.001)
                             let v = abs(value.location.x - lx) / CGFloat(dt)
-                            stretch = reduceMotion ? 1 : min(1 + v / 4200, 1.18)
+                            let target = reduceMotion ? 1 : min(1 + v / 3000, 1.32)
+                            let quantized = (target * 50).rounded() / 50
+                            if quantized != stretch { stretch = quantized }
                         }
                         lastDragX = value.location.x
                         lastDragTime = now
-                        dragCenterX = value.location.x
-                        dragIndex = idx
+                        if dragCenterX == nil || abs(value.location.x - (dragCenterX ?? 0)) > 0.5 {
+                            dragCenterX = value.location.x
+                        }
+                        if dragIndex != idx { dragIndex = idx }
                     }
                     .onEnded { value in
                         let idx = index(at: value.location.x, itemW: itemW)
@@ -1528,7 +1562,7 @@ struct LiquidTabBar: View {
             )
         }
         .frame(height: barHeight)
-        .padding(.horizontal, 16).padding(.bottom, 10).padding(.top, 8)
+        .padding(.horizontal, 14).padding(.bottom, 12).padding(.top, 10)
     }
 
     /// 透明玻璃透镜：iOS 26 真 glassEffect 折射罩住图标；iOS 18 超薄材质+高光模拟。
@@ -1546,17 +1580,17 @@ struct LiquidTabBar: View {
             }
             // 顶部镜面高光
             Capsule()
-                .fill(LinearGradient(colors: [.white.opacity(pressing ? 0.38 : 0.24), .white.opacity(0)],
+                .fill(LinearGradient(colors: [.white.opacity(pressing ? 0.50 : 0.32), .white.opacity(0)],
                                      startPoint: .top, endPoint: .center))
-                .padding(.horizontal, 7).padding(.top, 3).padding(.bottom, 16)
+                .padding(.horizontal, 8).padding(.top, 3).padding(.bottom, 20)
             // 边缘折射细边
             Capsule().stroke(
                 AngularGradient(colors: [.white.opacity(0.85), .cyan.opacity(0.35), .white.opacity(0.12),
                                          .pink.opacity(0.35), .white.opacity(0.85)],
                                 center: .center),
-                lineWidth: pressing ? 1.3 : 0.9)
+                lineWidth: pressing ? 1.7 : 1.1)
         }
-        .shadow(color: .black.opacity(pressing ? 0.38 : 0.18), radius: pressing ? 16 : 8, y: pressing ? 8 : 3)
+        .shadow(color: .black.opacity(pressing ? 0.45 : 0.22), radius: pressing ? 22 : 10, y: pressing ? 11 : 4)
     }
 
     private func index(at x: CGFloat, itemW: CGFloat) -> Int {
@@ -1579,7 +1613,8 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            AuroraBackground()
+            // 静态背景不随业务状态重绘（共享渲染、只在需要时绘制）
+            AuroraBackground().equatable()
             VStack(spacing: 0) {
                 header
                 ZStack {
@@ -1643,7 +1678,7 @@ struct ContentView: View {
                 pendingCatalog = nil
             }
         } message: {
-            Text(pendingCatalog.map { "\($0.0.name) \($0.0.version)\n\($0.0.desc)\n来源：原工具云端清单，下载后推送电视安装。\($0.1 ? "装完核对桌面入口，默认桌面请在电视上手动确认。" : "")" } ?? "")
+            Text(pendingCatalog.map { "\($0.0.name) \($0.0.version)\($0.0.variantBadge.map { "（\($0)）" } ?? "")\n\($0.0.desc)\($0.0.variantNote.map { "\n\($0)" } ?? "")\n来源：原工具云端清单，下载后推送电视安装。\($0.1 ? "装完自动核对 HOME 入口并上屏下一步，默认桌面/守护请在电视上手动确认。" : "")" } ?? "")
         }
     }
 
@@ -2008,6 +2043,20 @@ struct ContentView: View {
                     channelChip("游戏厅", "gamecontroller.fill", "gamehall", [.green, .teal])
                 }
                 if !vm.installPhase.isEmpty || !vm.installError.isEmpty { installProgressCard }
+                if !vm.desktopNextStep.isEmpty {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "list.number").foregroundStyle(.cyan)
+                        Text(vm.desktopNextStep).font(.subheadline).foregroundStyle(.white.opacity(0.92))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Button { vm.desktopNextStep = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.white.opacity(0.45))
+                        }.buttonStyle(.plain)
+                    }
+                    .padding(14)
+                    .background(Color.cyan.opacity(0.12), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.cyan.opacity(0.4), lineWidth: 0.9))
+                }
                 if vm.catalog.isEmpty {
                     emptyState(symbol: "cloud", title: "清单还没拉下来", desc: "点上方分类，从原工具云端拉取")
                         .frame(height: 220)
@@ -2030,7 +2079,9 @@ struct ContentView: View {
     }
 
     var aerialHero: some View {
-        let aerial = vm.catalog.first(where: { $0.package == "app.orchard.tv" })
+        // 一键默认装标准版（有 HOME）；清单里只有守护版时才退到守护版
+        let aerial = vm.catalog.first(where: { $0.package == "app.orchard.tv" && $0.isStandard })
+            ?? vm.catalog.first(where: { $0.package == "app.orchard.tv" })
         return ZStack(alignment: .bottomLeading) {
             LinearGradient(colors: [Color(red: 0.98, green: 0.55, blue: 0.25),
                                     Color(red: 0.85, green: 0.25, blue: 0.45),
@@ -2048,7 +2099,11 @@ struct ContentView: View {
                 Text("Aerial 桌面").font(.system(size: 32, weight: .bold)).tracking(-0.6)
                 Text("参照 tvOS 的干净桌面 · 无广告 · 航拍屏保 · 玻璃底板")
                     .font(.subheadline).foregroundStyle(.white.opacity(0.88))
-                PrimaryButton(title: "一键安装并设为桌面", symbol: "sparkles",
+                Text(aerial?.isGuard == true
+                     ? "清单里只有守护版：无 HOME，装完要在电视无障碍里开守护"
+                     : "一键装标准版（有 HOME 入口，可设默认桌面）；守护版在下方清单，装不上再用")
+                    .font(.caption).foregroundStyle(.white.opacity(0.85))
+                PrimaryButton(title: aerial?.isGuard == true ? "一键安装守护版" : "一键装标准版并设为桌面", symbol: "sparkles",
                               colors: [.white.opacity(0.95), .white.opacity(0.75)],
                               disabled: !vm.isConnected || vm.isBusy || aerial == nil, darkText: true) {
                     if let aerial { pendingCatalog = (aerial, true) }
@@ -2097,6 +2152,12 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 7) {
                     Text(app.name).font(.system(size: 17, weight: .semibold)).lineLimit(1)
+                    if let badge = app.variantBadge {
+                        Text(badge).font(.caption2.bold())
+                            .foregroundStyle(app.isGuard ? Color.orange : Color.green)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background((app.isGuard ? Color.orange : Color.green).opacity(0.16), in: Capsule())
+                    }
                     if !app.version.isEmpty {
                         Text(app.version).font(.caption2).foregroundStyle(.white.opacity(0.6))
                             .padding(.horizontal, 7).padding(.vertical, 2)
@@ -2105,6 +2166,11 @@ struct ContentView: View {
                 }
                 Text(app.desc.isEmpty ? app.package : app.desc)
                     .font(.caption).foregroundStyle(.white.opacity(0.55)).lineLimit(2)
+                if let note = app.variantNote {
+                    Text(note).font(.caption2)
+                        .foregroundStyle(app.isGuard ? Color.orange.opacity(0.9) : Color.green.opacity(0.9))
+                        .lineLimit(2)
+                }
             }
             Spacer()
             Button {
@@ -2369,7 +2435,7 @@ struct ContentView: View {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 3.4.5 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 3.4.6 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }

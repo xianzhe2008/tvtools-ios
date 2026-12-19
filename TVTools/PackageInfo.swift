@@ -407,9 +407,32 @@ enum PackageInfo {
 
 struct CatalogApp: Identifiable {
     let id = UUID()
+    /// 云端清单条目 id，如 aerial-standard / aerial-guard
+    var catalogID: String = ""
+    /// 云端清单 tag，如 桌面 / 守护 / 轻量
+    var tag: String = ""
     let name: String
     let package: String
     let version: String
     let url: String
     let desc: String
+
+    /// 守护版：不声明 HOME 入口，靠无障碍守护接管，不能设为默认桌面
+    var isGuard: Bool {
+        catalogID.lowercased().contains("guard") || tag.contains("守护") || name.contains("守护")
+    }
+    /// 标准版：声明 MAIN+HOME 入口，可在电视系统里设为默认桌面
+    var isStandard: Bool {
+        !isGuard && (catalogID.lowercased().contains("standard") || tag == "桌面")
+    }
+    var variantBadge: String? {
+        if isGuard { return "守护版 · 无 HOME" }
+        if isStandard { return "标准版 · 有 HOME" }
+        return nil
+    }
+    var variantNote: String? {
+        if isGuard { return "无 HOME 入口，装完要在电视 设置→无障碍 里手动开守护；标准版装不上再用它" }
+        if isStandard { return "有 HOME 入口，装完可在电视系统里设为默认桌面（优先装这个）" }
+        return nil
+    }
 }
