@@ -1052,7 +1052,7 @@ final class TVViewModel: ObservableObject {
     }
     /// 从 resolve/query --brief 输出里提取组件名（pkg/.Activity 或 pkg/full.Class）。
     /// 只接受无空格、包名带点的行；排除系统选择器 ResolverActivity。
-    func parseActivityComponents(_ out: String) -> [String] {
+    nonisolated func parseActivityComponents(_ out: String) -> [String] {
         var result: [String] = []
         for raw in out.split(separator: "\n") {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -1084,7 +1084,7 @@ final class TVViewModel: ObservableObject {
             let before = await topActivity()
             appendLog("打开电视设置：按键前前台=\(before.isEmpty ? "(查不到)" : before.prefix(140))")
             var candidates: [String] = []
-            func addCandidates(_ comps: [String], source: String) {
+            let addCandidates: @MainActor ([String], String) -> Void = { comps, source in
                 for c in comps where !candidates.contains(c) {
                     // 桌面本体不是设置入口，排除，避免把灵控桌面当设置打开
                     if c.hasPrefix("com.tcl.cyberui/") { continue }
@@ -1092,16 +1092,16 @@ final class TVViewModel: ObservableObject {
                     appendLog("设置候选[\(source)]: \(c)")
                 }
             }
-            func resolve(_ label: String, _ cmd: String) async -> [String] {
+            let resolve: @MainActor (String, String) async -> [String] = { label, cmd in
                 let out = (try? await client.shell(cmd)) ?? ""
                 let comps = parseActivityComponents(out)
                 appendLog("解析[\(label)]: \(comps.isEmpty ? "无（\(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))）" : comps.joined(separator: ", "))")
                 return comps
             }
             // 1) 全局标准入口多种 action/category（只读解析）
-            addCandidates(await resolve("SETTINGS", "cmd package resolve-activity --brief -a android.settings.SETTINGS 2>/dev/null"), source: "SETTINGS")
-            addCandidates(await resolve("SETTINGS query", "cmd package query-activities --brief -a android.settings.SETTINGS 2>/dev/null"), source: "SETTINGS query")
-            addCandidates(await resolve("TV_SETTINGS", "cmd package resolve-activity --brief -a android.settings.TV_SETTINGS 2>/dev/null"), source: "TV_SETTINGS")
+            addCandidates(await resolve("SETTINGS", "cmd package resolve-activity --brief -a android.settings.SETTINGS 2>/dev/null"), "SETTINGS")
+            addCandidates(await resolve("SETTINGS query", "cmd package query-activities --brief -a android.settings.SETTINGS 2>/dev/null"), "SETTINGS query")
+            addCandidates(await resolve("TV_SETTINGS", "cmd package resolve-activity --brief -a android.settings.TV_SETTINGS 2>/dev/null"), "TV_SETTINGS")
             // 2) 找含 settings 的包，知名包优先
             let pmOut = (try? await client.shell("pm list packages 2>/dev/null | grep -i setting")) ?? ""
             var settingPkgs = pmOut.split(separator: "\n").map {
@@ -1118,10 +1118,10 @@ final class TVViewModel: ObservableObject {
             appendLog("含 settings 的包: \(settingPkgs.isEmpty ? "(无)" : settingPkgs.joined(separator: ", "))")
             // 3) 每包多组合解析 + dumpsys 发现交叉验证
             for pkg in settingPkgs {
-                addCandidates(await resolve("\(pkg) MAIN+LEANBACK", "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LEANBACK_LAUNCHER -p \(pkg) 2>/dev/null"), source: "\(pkg) LEANBACK")
-                addCandidates(await resolve("\(pkg) MAIN+LAUNCHER", "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p \(pkg) 2>/dev/null"), source: "\(pkg) LAUNCHER")
-                addCandidates(await resolve("\(pkg) MAIN", "cmd package query-activities --brief -a android.intent.action.MAIN -p \(pkg) 2>/dev/null"), source: "\(pkg) MAIN")
-                addCandidates(await resolve("\(pkg) SETTINGS", "cmd package resolve-activity --brief -a android.settings.SETTINGS -p \(pkg) 2>/dev/null"), source: "\(pkg) SETTINGS")
+                addCandidates(await resolve("\(pkg) MAIN+LEANBACK", "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LEANBACK_LAUNCHER -p \(pkg) 2>/dev/null"), "\(pkg) LEANBACK")
+                addCandidates(await resolve("\(pkg) MAIN+LAUNCHER", "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p \(pkg) 2>/dev/null"), "\(pkg) LAUNCHER")
+                addCandidates(await resolve("\(pkg) MAIN", "cmd package query-activities --brief -a android.intent.action.MAIN -p \(pkg) 2>/dev/null"), "\(pkg) MAIN")
+                addCandidates(await resolve("\(pkg) SETTINGS", "cmd package resolve-activity --brief -a android.settings.SETTINGS -p \(pkg) 2>/dev/null"), "\(pkg) SETTINGS")
                 // dumpsys 只读发现：记录该包声明的入口，与解析器结果对照；
                 // 解析器没返回的只记录不启动（未确认导出）。
                 let dump = (try? await client.shell("dumpsys package \(pkg) 2>/dev/null | grep -E 'android.intent.action.MAIN|LEANBACK_LAUNCHER|android.intent.category.LAUNCHER|android.settings.SETTINGS' -B 1 | head -40")) ?? ""
@@ -1132,7 +1132,7 @@ final class TVViewModel: ObservableObject {
                         // 显式组件再向解析器确认一次导出状态，确认到才加入候选
                         let check = await resolve("确认导出 \(c)", "cmd package query-activities --brief -n \(shellQuote(c)) 2>/dev/null")
                         if check.contains(where: { $0.hasPrefix(pkg + "/") }) {
-                            addCandidates([c], source: "dumpsys+解析器确认")
+                            addCandidates([c], "dumpsys+解析器确认")
                         } else {
                             appendLog("跳过 \(c)：dumpsys 有声明但解析器未返回，未确认导出，不硬启动")
                         }
