@@ -347,7 +347,7 @@ final class TVViewModel: ObservableObject {
             scanning = false
         }
     }
-    static func localIP() -> String? {
+    nonisolated static func localIP() -> String? {
         var addr: String?
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
@@ -367,7 +367,7 @@ final class TVViewModel: ObservableObject {
         }
         return addr
     }
-    static func probe(_ host: String) async -> Bool {
+    nonisolated static func probe(_ host: String) async -> Bool {
         await withCheckedContinuation { cont in
             let conn = NWConnection(host: NWEndpoint.Host(host), port: 5555, using: .tcp)
             // 状态回调与超时在不同队列竞态，旧版 done 无锁可重复 resume 直接崩
@@ -800,13 +800,28 @@ final class TVViewModel: ObservableObject {
     func setupDesktop(package pkg: String) async {
         let path = (try? await client.shell("pm path \(pkg)")) ?? ""
         let enabled = (try? await client.shell("pm list packages -e \(pkg)")) ?? ""
-        let homes = (try? await client.shell("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME")) ?? ""
-        let hasHome = homes.contains(pkg + "/")
+        // 多路核对 HOME 入口：全局查询、限定本包查询、resolve、dumpsys 声明。
+        // Aerial 有 standard（声明 HOME）与 guard（不声明 HOME，靠无障碍守护）两版，
+        // 云端清单装到的可能是 guard 版——多路都查不到才判无 HOME，并把证据打进日志。
+        let homesGlobal = (try? await client.shell("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME")) ?? ""
+        let homesPkg = (try? await client.shell("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME -p \(pkg) 2>/dev/null")) ?? ""
+        let resolved = (try? await client.shell("cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME -p \(pkg) 2>/dev/null")) ?? ""
+        let dump = (try? await client.shell("dumpsys package \(pkg) 2>/dev/null | grep -E 'versionName|android.intent.category.HOME|android.intent.action.MAIN' | head -20")) ?? ""
+        let components = (homesGlobal + "\n" + homesPkg + "\n" + resolved)
+            .split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix(pkg + "/") }
+        let dumpHasHome = dump.contains("android.intent.category.HOME")
+        let hasHome = !components.isEmpty || dumpHasHome
         appendLog("桌面核对 \(pkg)：已安装=\(path.contains("package:") ? "是" : "否")，已启用=\(enabled.contains(pkg) ? "是" : "否")，含 MAIN+HOME 入口=\(hasHome ? "是" : "未查到")")
+        appendLog("HOME 入口组件：\(components.isEmpty ? "(查询无本包组件)" : Array(Set(components)).joined(separator: ", "))；dumpsys 声明 HOME=\(dumpHasHome ? "是" : "否")")
+        let ver = dump.split(separator: "\n").first { $0.contains("versionName") }?.trimmingCharacters(in: .whitespaces) ?? ""
+        if !ver.isEmpty { appendLog("已装版本：\(ver)") }
         if hasHome {
             appendLog("请在电视系统设置/默认应用界面由你本人选择该桌面并确认；本工具不自动改默认桌面。原厂桌面保留，不要删除。")
+        } else if pkg.hasPrefix("app.orchard.tv") {
+            appendLog("该包多路核对均无 HOME 入口：装到的应是 Aerial guard 版（不声明 HOME，靠无障碍守护接管，专为 TCL 等拒绝第三方桌面的固件）。它不能在系统里设为默认桌面；可在电视设置→无障碍里手动开启它的守护服务，或改装清单里标 standard/标准版的桌面。普通 MainActivity 不等于 HOME。")
         } else {
-            appendLog("该包未查到 HOME 入口，不能当作桌面；普通 MainActivity 不等于 HOME。")
+            appendLog("该包多路核对均无 HOME 入口，不能当作桌面；请改装清单里带 HOME 入口的桌面条目。普通 MainActivity 不等于 HOME。")
         }
         await loadDeviceInfo()
     }
@@ -1439,7 +1454,7 @@ struct LiquidTabBar: View {
             let lastCenter = pad + itemW * (CGFloat(items.count) - 0.5)
             let lensCenter = dragCenterX.map { min(max($0, firstCenter), lastCenter) } ?? restCenter
             let lensW = (itemW - 2) * (pressing ? stretch : 1)
-            let lensH = pressing ? (barHeight - 6) * 1.34 : barHeight - 10
+            let lensH = pressing ? (barHeight - 6) * 1.16 : barHeight - 10
             ZStack(alignment: .leading) {
                 // 栏体
                 Capsule()
@@ -1463,18 +1478,12 @@ struct LiquidTabBar: View {
                     }
                 }
                 .padding(.horizontal, pad)
-                .layerEffect(
-                    ShaderLibrary.default.lensRefraction(
-                        .float2(Float(lensCenter), Float(barHeight / 2 + (pressing ? -5 : 0))),
-                        .float2(Float(lensW), Float(lensH)),
-                        .float(reduceMotion ? 0 : (pressing ? 1.0 : 0.45))),
-                    maxSampleOffset: CGSize(width: 26, height: 14))
-                .animation(reduceMotion ? .easeOut(duration: 0.15)
-                           : .spring(response: 0.30, dampingFraction: 0.76), value: lensCenter)
+                // 图标文字层不挂任何形变/shader：折射只靠透镜层边缘高光，
+                // 避免选中图标文字被拉变形重叠（v3.4.4 实机问题，豆包版同结论）
                 // 液态玻璃透镜层：罩在图标之上，长按凸起溢出栏高，滑动横向拉伸
                 lens
                     .frame(width: lensW, height: lensH)
-                    .offset(x: lensCenter - lensW / 2, y: pressing ? -5 : 0)
+                    .offset(x: lensCenter - lensW / 2, y: pressing ? -2 : 0)
                     .animation(reduceMotion ? .easeOut(duration: 0.15)
                                : .spring(response: 0.30, dampingFraction: 0.76), value: lensCenter)
                     .animation(reduceMotion ? .easeOut(duration: 0.15)
@@ -1499,7 +1508,7 @@ struct LiquidTabBar: View {
                         if let lx = lastDragX, let lt = lastDragTime {
                             let dt = max(now.timeIntervalSince(lt), 0.001)
                             let v = abs(value.location.x - lx) / CGFloat(dt)
-                            stretch = reduceMotion ? 1 : min(1 + v / 2600, 1.38)
+                            stretch = reduceMotion ? 1 : min(1 + v / 4200, 1.18)
                         }
                         lastDragX = value.location.x
                         lastDragTime = now
@@ -2360,7 +2369,7 @@ struct ContentView: View {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 3.4.4 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 3.4.5 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }
