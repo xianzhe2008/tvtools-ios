@@ -81,6 +81,8 @@ final class TVViewModel: ObservableObject {
     @Published var deviceInfo: [(String, String)] = []
     @Published var foundTVs: [String] = []
     @Published var scanning = false
+    @Published var scanMessage = ""
+    @Published var scanProgress = 0
     @Published var catalog: [CatalogApp] = []
     @Published var catalogTitle = ""
     @Published var screenshot: UIImage?
@@ -310,28 +312,38 @@ final class TVViewModel: ObservableObject {
     }
     // 局域网扫描 5555
     func scanLAN() {
-        scanning = true; foundTVs = []
+        guard !scanning else { return }
+        scanning = true; foundTVs = []; scanMessage = ""; scanProgress = 0
         appendLog("扫描局域网电视（5555 端口）…")
         Task {
             guard let local = Self.localIP() else {
+                scanMessage = "没扫到电视：手机还没连上 Wi-Fi，拿不到局域网 IP。先连家里 Wi-Fi，再点扫描；或在电视设置里看 IP，手动填到上面连接。"
                 appendLog("拿不到手机局域网 IP，先连 Wi-Fi"); scanning = false; return
             }
             let prefix = local.split(separator: ".").prefix(3).joined(separator: ".")
             appendLog("本机 \(local)，扫描 \(prefix).1-254")
             var found: [String] = []
-            // 限并发 32：254 个 NWConnection 同时探会抢主线程和网络栈，扫描页明显卡
+            // 限并发 16：并发太高抢网络栈和主线程，雷达动画掉帧；16 路探活不卡界面
             let hosts = (1...254).map { "\(prefix).\($0)" }.filter { $0 != local }
-            for batchStart in stride(from: 0, to: hosts.count, by: 32) {
-                let batch = Array(hosts[batchStart..<min(batchStart + 32, hosts.count)])
+            for batchStart in stride(from: 0, to: hosts.count, by: 16) {
+                let batch = Array(hosts[batchStart..<min(batchStart + 16, hosts.count)])
                 await withTaskGroup(of: String?.self) { group in
                     for host in batch {
                         group.addTask { await Self.probe(host) ? host : nil }
                     }
                     for await r in group { if let r { found.append(r) } }
                 }
+                scanProgress = min(batchStart + 16, hosts.count)
+                if found.sorted() != foundTVs { foundTVs = found.sorted() }
             }
             foundTVs = found.sorted()
-            appendLog(found.isEmpty ? "没扫到开着 ADB 的电视：确认电视已开网络调试、同一 Wi-Fi、路由器没开设备隔离" : "扫到: \(foundTVs.joined(separator: ", "))")
+            if found.isEmpty {
+                scanMessage = "没扫到开着网络调试的电视。下一步：①电视和手机连同一个 Wi-Fi（别用访客网络）；②电视上打开网络调试/ADB（分品牌开法在下面）；③路由器关掉设备隔离。还不行就在电视设置→网络里看电视 IP，手动填到上面点连接。"
+                appendLog("没扫到开着 ADB 的电视：确认电视已开网络调试、同一 Wi-Fi、路由器没开设备隔离")
+            } else {
+                scanMessage = "扫到 \(found.count) 台开着网络调试的电视，点下面任意一台连接。"
+                appendLog("扫到: \(foundTVs.joined(separator: ", "))")
+            }
             scanning = false
         }
     }
@@ -1451,6 +1463,14 @@ struct LiquidTabBar: View {
                     }
                 }
                 .padding(.horizontal, pad)
+                .layerEffect(
+                    ShaderLibrary.default.lensRefraction(
+                        .float2(Float(lensCenter), Float(barHeight / 2 + (pressing ? -5 : 0))),
+                        .float2(Float(lensW), Float(lensH)),
+                        .float(reduceMotion ? 0 : (pressing ? 1.0 : 0.45))),
+                    maxSampleOffset: CGSize(width: 26, height: 14))
+                .animation(reduceMotion ? .easeOut(duration: 0.15)
+                           : .spring(response: 0.30, dampingFraction: 0.76), value: lensCenter)
                 // 液态玻璃透镜层：罩在图标之上，长按凸起溢出栏高，滑动横向拉伸
                 lens
                     .frame(width: lensW, height: lensH)
@@ -1686,7 +1706,26 @@ struct ContentView: View {
                         }
                         GhostButton(title: vm.scanning ? "扫描中…" : "扫描找电视", symbol: "radar", disabled: vm.scanning) { vm.scanLAN() }
                     }
-                    if vm.scanning { RadarView() }
+                    if vm.scanning {
+                        RadarView()
+                        Text("正在扫描局域网…已探 \(vm.scanProgress)/253")
+                            .font(.caption).foregroundStyle(.white.opacity(0.6))
+                            .frame(maxWidth: .infinity)
+                    }
+                    if !vm.scanMessage.isEmpty {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: vm.foundTVs.isEmpty ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                                .foregroundStyle(vm.foundTVs.isEmpty ? .orange : .green)
+                            Text(vm.scanMessage).font(.caption).foregroundStyle(.white.opacity(0.85))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(12)
+                        .background((vm.foundTVs.isEmpty ? Color.orange : Color.green).opacity(0.12),
+                                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke((vm.foundTVs.isEmpty ? Color.orange : Color.green).opacity(0.35), lineWidth: 0.8))
+                    }
                     ForEach(vm.foundTVs, id: \.self) { ip in
                         Button { vm.connect(to: ip) } label: {
                             HStack(spacing: 12) {
@@ -2530,18 +2569,26 @@ struct RadarView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         ZStack {
-            ForEach(1...3, id: \.self) { i in
-                Circle().stroke(.cyan.opacity(0.35 - Double(i) * 0.08), lineWidth: 1)
-                    .frame(width: CGFloat(i) * 52, height: CGFloat(i) * 52)
+            // 静态圈用 Canvas 一次画完，不参与每帧重绘
+            Canvas { ctx, size in
+                let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                for i in 1...3 {
+                    let r = CGFloat(i) * 26
+                    let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+                    ctx.stroke(Path(ellipseIn: rect),
+                               with: .color(.cyan.opacity(0.35 - Double(i) * 0.08)), lineWidth: 1)
+                }
+                let dot = CGRect(x: center.x - 4, y: center.y - 4, width: 8, height: 8)
+                ctx.fill(Path(ellipseIn: dot), with: .color(.cyan))
             }
-            Circle().fill(.cyan).frame(width: 8, height: 8).shadow(color: .cyan, radius: 6)
-            Capsule().fill(LinearGradient(colors: [.cyan.opacity(0.7), .clear], startPoint: .leading, endPoint: .trailing))
+            // 扫掠只做旋转变换（GPU 合成），无阴影无模糊，不抢主线程
+            Capsule().fill(LinearGradient(colors: [.cyan.opacity(0.65), .clear], startPoint: .leading, endPoint: .trailing))
                 .frame(width: 78, height: 3)
                 .offset(x: 39)
                 .rotationEffect(.degrees(sweep ? 360 : 0))
         }
         .frame(height: 170)
         .frame(maxWidth: .infinity)
-        .onAppear { if !reduceMotion { withAnimation(.linear(duration: 2.2).repeatForever(autoreverses: false)) { sweep = true } } }
+        .onAppear { if !reduceMotion { withAnimation(.linear(duration: 3.0).repeatForever(autoreverses: false)) { sweep = true } } }
     }
 }
