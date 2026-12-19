@@ -158,13 +158,13 @@ enum DeliveryPolicy {
             value.range(of: #"install_switch_flag\s*[:=]\s*0\b"#, options: .regularExpression) != nil
     }
 
-    enum Mode { case direct, fileInstall, confirm, save }
+    enum Mode { case direct, deploy, fileInstall, confirm, save }
     enum Route: Equatable { case session, stream, legacy, confirm, save }
 
     static func route(_ mode: Mode, denied: Bool, banner: String, sdk: Int, preferSession: Bool = false, preferFile: Bool = false) -> Route {
         if mode == .save { return .save }
         if mode == .confirm || denied { return .confirm }
-        if mode == .fileInstall || preferFile { return .legacy }
+        if mode == .deploy || mode == .fileInstall || preferFile { return .legacy }
         let fields = banner.replacingOccurrences(of: "\0", with: "").components(separatedBy: ";")
         let cmd = fields.contains { field in
             let part = field.components(separatedBy: "features=")
@@ -187,6 +187,13 @@ enum DeliveryPolicy {
     static func writeSucceeded(_ reply: String) -> Bool {
         guard !denied(reply), let line = DesktopParser.lines(reply).last else { return false }
         return line == "Success" || line.hasPrefix("Success: streamed ")
+    }
+
+    static func mediaFileID(_ reply: String) -> Int? {
+        let lines = DesktopParser.lines(reply)
+        guard lines.count == 1, let text = lines.first, text.hasPrefix("Row: 0 _id="),
+              let id = Int(text.dropFirst("Row: 0 _id=".count)), id > 0 else { return nil }
+        return id
     }
 
     static func installerError(_ reply: String) -> Bool {

@@ -23,11 +23,12 @@ extension ContentView {
                     Label("电视已拒绝静默安装。可选择「在电视上确认安装」，只请求一次。", systemImage: "hand.tap")
                         .font(.footnote).foregroundStyle(.orange)
                 }
+                if vm.isConnected { tvInstallOptions }
                 if storePage == 0 {
                     aerialPanel
                 } else {
                     GlassField(placeholder: "搜索名称或用途", text: $storeQuery)
-                    let results = StoreItem.items.filter {
+                    let results = vm.storeItems.filter {
                         $0.desktop == (storePage == 2) && (storeQuery.isEmpty ||
                         ($0.name + $0.package + $0.info).localizedCaseInsensitiveContains(storeQuery))
                     }
@@ -81,13 +82,19 @@ extension ContentView {
             }
             Divider()
             Text("先试用，再选主页").font(.headline)
-            Text("① 获取适配版本，选择「直接安装到电视」。\n② 刷新桌面，打开 Aerial 试用。\n③ 在系统选择主页后，点「实测主页键」。")
+            if vm.isConnected && item.supports(vm.sdkInt) && !vm.aerialPresent {
+                PrimaryButton(title: "一键部署 Aerial", symbol: "arrow.down.to.line", colors: [.mint, .cyan],
+                              disabled: vm.isBusy || vm.sendingSettings, darkText: true) {
+                    vm.fetch(item, mode: .deploy)
+                }
+            }
+            Text("自动下载、校验、传输并请求安装。若电视限制直接安装，会尝试打开系统安装器，请在电视上确认。安装后先试用，再选择默认主页。")
                 .font(.footnote).lineSpacing(4)
             Text("保留原厂桌面。部分电视限制更换主页，固件开机广告可能仍会出现。")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button { selectedItem = item } label: {
-                    Label(vm.aerialPresent ? "获取安装包" : "获取 Aerial", systemImage: "arrow.down.circle.fill")
+                    Label(vm.aerialPresent ? "获取安装包" : "更多安装方式", systemImage: "arrow.down.circle.fill")
                         .font(.subheadline.bold()).padding(12)
                         .background(.mint, in: Capsule()).foregroundStyle(.black)
                 }.disabled(vm.isBusy)
@@ -185,7 +192,7 @@ extension ContentView {
                 GhostButton(title: "打开电视设置", symbol: "gearshape", disabled: !vm.isConnected || vm.isBusy) { vm.openTVSettings() }
                 GhostButton(title: "恢复原厂桌面", symbol: "arrow.uturn.backward", disabled: !vm.isConnected || vm.isBusy) { showRestoreConfirm = true }
             }
-            if !vm.settingsNote.isEmpty { Text(vm.settingsNote).font(.footnote).foregroundStyle(.mint) }
+
             Text("在电视默认应用中手动选择主页应用；预览不切换默认值。不要停用或卸载原厂桌面。")
                 .font(.caption).foregroundStyle(.secondary)
         }

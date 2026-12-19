@@ -55,6 +55,11 @@ struct DesktopCoreTests {
         require(DeliveryPolicy.route(.fileInstall, denied: true, banner: "", sdk: 28) == .confirm, "policy wins over compatibility")
         require(DeliveryPolicy.route(.confirm, denied: false, banner: "", sdk: 28, preferFile: true) == .confirm, "explicit installer remains explicit")
         require(DeliveryPolicy.route(.save, denied: false, banner: "", sdk: 28, preferFile: true) == .save, "transfer-only never submits")
+        require(DeliveryPolicy.route(.deploy, denied: true, banner: "", sdk: 28) == .confirm, "deploy respects installer policy")
+        require(DeliveryPolicy.route(.deploy, denied: false, banner: "features=cmd", sdk: 30) == .legacy, "deploy stages complete file")
+        require(DeliveryPolicy.mediaFileID("Row: 0 _id=321") == 321, "unique media id")
+        require(DeliveryPolicy.mediaFileID("Row: 0 _id=1\nRow: 1 _id=2") == nil, "ambiguous media id")
+        require(DeliveryPolicy.mediaFileID("Row: 0 _id=12; foo") == nil, "invalid media id")
         let locked = "Get install_switch_flag: 0\ninstall apk has be disabled from pm by system default!"
         require(DeliveryPolicy.denied(locked), "TCL refusal")
         require(!DeliveryPolicy.succeeded(locked + "\nSuccess"), "denial overrides success")
@@ -96,6 +101,23 @@ struct DesktopCoreTests {
         require(RemoteGesture.command(x: 0, y: 44)?.0 == 20, "down")
         require(RemoteGesture.command(x: -32, y: 10)?.0 == 21, "left")
         require(RemoteGesture.command(x: 50, y: -15)?.0 == 22, "right")
+        require(DisplayOption.awake.next("6", enabled: true, capability: "") == 7, "preserve other power bits")
+        require(DisplayOption.awake.next("7", enabled: false, capability: "") == 6, "clear AC bit only")
+        require(DisplayOption.ambient.next("null", enabled: true, capability: "") == nil, "unknown AOD not written")
+        require(DisplayOption.ambient.next("0", enabled: true, capability: "false") == nil, "unsupported AOD")
+        require(DisplayOption.ambient.next("0", enabled: true, capability: "true") == 1, "supported AOD")
+        let aerial = StoreItem.items[0]
+        let testFeed = UpdateFeed(schema: 1, revision: 5, build: 32, bytes: 1300000, version: "4.4.1",
+            sha256: String(repeating: "5", count: 64), notes: "", fileFirstBrands: ["小米/Redmi"],
+            releases: [.init(package: aerial.package, version: "2.34", tag: "v2.34", asset: "standard.apk",
+                              sha256: aerial.hash, bytes: 50000)])
+        let encoded = try! JSONEncoder().encode(testFeed)
+        let valid = try! UpdateFeed.decode(encoded)
+        require(valid.apply(aerial).url == "https://github.com/pengchujin/aerial-tv/releases/download/v2.34/standard.apk", "fixed release repository")
+        require(valid.ipa.absoluteString == "https://xianzhe2008.github.io/tv/TVTools-4.4.1-32-Compat.ipa", "fixed IPA host")
+        require((try? UpdateFeed.decode(encoded, minimum: 6)) == nil, "reject stale feed")
+        let badData = String(decoding: encoded, as: UTF8.self).replacingOccurrences(of: "standard.apk", with: "../bad.apk")
+        require((try? UpdateFeed.decode(Data(badData.utf8))) == nil, "reject external paths")
         print("DesktopCoreTests PASS")
     }
 }

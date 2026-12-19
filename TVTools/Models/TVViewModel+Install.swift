@@ -199,29 +199,58 @@ extension TVViewModel {
         }
     }
 
+    // Use a system-indexed URI when possible. The lookup is restricted to our
+    // randomly named APK and verified size. Never use an arbitrary provider URI.
+    private func installerArguments() async -> String {
+        let file = "file://" + savedPath
+        let type = " -t application/vnd.android.package-archive"
+        let fallback = "-d " + shellQuote(file) + type
+        guard sdkInt >= 24 else { return fallback }
+        let name = URL(fileURLWithPath: savedPath).lastPathComponent
+        guard name.range(of: #"^[a-zA-Z0-9._-]+\.apk$"#, options: .regularExpression) != nil else { return fallback }
+        _ = try? await client.shellOnce("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d \(shellQuote(file))", timeout: 6)
+        let base = "content://media/external/file"
+        let filter = shellQuote("_display_name='\(name)' AND _size=\(savedLength)")
+        for _ in 0..<2 {
+            guard client.isConnected else { break }
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            let raw = try? await client.shellOnce("content query --uri \(base) --projection _id --where \(filter)", timeout: 5)
+            if let id = DeliveryPolicy.mediaFileID(raw ?? "") {
+                let uri = shellQuote("\(base)/\(id)")
+                if let raw = try? await client.shellOnce("cmd package resolve-activity --brief -a android.intent.action.VIEW -d \(uri)\(type)", timeout: 5),
+                   let handler = DesktopParser.resolved(raw), handler.package.lowercased().contains("installer") {
+                    appendLog("系统安装器支持内容 URI，使用只读临时授权")
+                    return "-d \(uri)\(type) --grant-read-uri-permission"
+                }
+            }
+        }
+        appendLog("未解析到内容 URI 安装入口，使用系统文件打开请求")
+        return fallback
+    }
+
     private func presentInstaller() async throws {
         guard !hasRequestedInstaller, savedLength > 0, savedPath.contains("/Download/"),
               await remoteFileSize(savedPath) == savedLength else {
             throw DeliveryError("未能复核电视上的 APK，未发出安装请求。")
         }
-        let uri = shellQuote("file://" + savedPath)
-        let args = "-d \(uri) -t application/vnd.android.package-archive"
+        installPhase = "已传完，正在匹配电视系统安装器…"
+        let args = await installerArguments()
         var action = "android.intent.action.VIEW"
-        if sdkInt >= 24 {
+        if sdkInt >= 24 && !args.contains("content://") {
             let query = "cmd package resolve-activity --brief -a android.intent.action.INSTALL_PACKAGE \(args)"
             if let raw = try? await client.shell(query), let installer = DesktopParser.resolved(raw),
                installer.package.lowercased().contains("installer") {
                 action = "android.intent.action.INSTALL_PACKAGE"
             }
         }
-        guard client.connectedHost == deliveryHost, client.deviceBanner == deliveryBanner else {
+        guard let host = deliveryHost, client.connectedHost == host, client.deviceBanner == deliveryBanner else {
             throw DeliveryError("电视连接发生变化，未请求安装。")
         }
         hasRequestedInstaller = true
         installSubmitted = true
         installPhase = "请在电视上确认安装…"
         appendLog("请求电视安装界面一次 \(action) \(savedPath)")
-        let result = try await client.shellOnce("am start -a \(action) \(args)")
+        let result = try await client.shellOnce("am start -W -a \(action) \(args)", timeout: 20)
         appendLog("系统安装界面回复 \(result.prefix(300))")
         if DeliveryPolicy.installerError(result) {
             receipt = "电视未接受安装界面请求"
@@ -232,7 +261,10 @@ extension TVViewModel {
         let top = DesktopParser.foreground(await topActivity())
         appendLog("请求后前台 \(top?.id ?? "未知")")
         let shown = top?.package.lowercased().contains("installer") == true
-        receipt = shown ? "安装界面已打开，请在电视上确认" : "已请求安装，未确认弹窗 · 请看电视"
+        receipt = shown ? "安装界面已打开，请在电视上确认" : "未确认弹窗，请检查电视屏幕"
+        if !shown {
+            installError = "如果电视没有提示，请点「打开电视下载管理器」，或从电视文件管理器的 Download 目录手动打开下方 APK。"
+        }
         if let pkg = savedPackage {
             for delay in [0, 2, 3, 4] {
                 if delay > 0 { try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
@@ -273,8 +305,8 @@ extension TVViewModel {
         else { throw DeliveryError("下载时电视连接已变化，请确认设备后重试。") }
         deliveryHost = host
         deliveryBanner = client.deviceBanner
-        if mode == .direct || mode == .fileInstall { await detectInstallPolicy() }
-        let fileFirst = DeliveryPolicy.preferFile(brand: brandKind, banner: deliveryBanner, sdk: sdkInt)
+        if mode == .direct || mode == .fileInstall || mode == .deploy { await detectInstallPolicy() }
+        let fileFirst = feed?.fileFirstBrands.contains(brandKind) == true || DeliveryPolicy.preferFile(brand: brandKind, banner: deliveryBanner, sdk: sdkInt)
         let route = DeliveryPolicy.route(mode, denied: deniedInSession, banner: deliveryBanner,
                                          sdk: sdkInt, preferSession: brandKind.contains("TCL"), preferFile: fileFirst)
         savedPackage = pkg
@@ -331,6 +363,29 @@ extension TVViewModel {
         appendLog("安装回复 \(out.prefix(250))")
         if DeliveryPolicy.denied(out) {
             deniedInSession = true
+            if mode == .deploy, client.connectedHost == host, client.deviceBanner == deliveryBanner {
+                appendLog("电视明确禁用直接安装，仅切换到用户确认，不再提交静默安装")
+                if !savedPath.contains("/Download/") {
+                    let original = savedPath
+                    guard let dir = await probeWritableDir(manual: true) else {
+                        throw DeliveryError("电视禁用直接安装，且未找到可用的 Download 目录。")
+                    }
+                    let visible = "\(dir)/\(pkg ?? "TVTools")-\(UUID().uuidString.prefix(8)).apk"
+                    installPhase = "系统要求电视确认，正在准备可见文件…"
+                    try await client.pushFile(localURL: tempURL, remotePath: visible, progress: report)
+                    guard await remoteFileSize(visible) == total, client.connectedHost == host,
+                          client.deviceBanner == deliveryBanner else {
+                        throw DeliveryError("未确认电视可见文件，未打开安装器。")
+                    }
+                    savedPath = visible
+                    savedLength = total
+                    if original.hasPrefix("/data/local/tmp/") {
+                        _ = try? await client.shellOnce("rm -f \(shellQuote(original))")
+                    }
+                }
+                try await presentInstaller()
+                return
+            }
             receipt = "系统拒绝直接安装 · 已停止"
             installError = savedPath.hasSuffix(".apk") && savedPath.contains("/Download/")
                 ? "可点下方按钮，在电视上确认安装。"
@@ -338,7 +393,13 @@ extension TVViewModel {
             return
         }
         guard DeliveryPolicy.succeeded(out) else {
-            receipt = "安装未确认 · 未自动重试"
+            if out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let pkg {
+                for _ in 0..<3 {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    if await verifyChange(pkg) { return }
+                }
+            }
+            receipt = out.contains("Failure") || out.contains("INSTALL_FAILED") ? "电视安装失败" : "安装未确认 · 未自动重试"
             throw DeliveryError("电视未确认安装。\(out.isEmpty ? "没有返回结果，请在电视核对。" : String(out.prefix(140)))")
         }
         if let pkg {

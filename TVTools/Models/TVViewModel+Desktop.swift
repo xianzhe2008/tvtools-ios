@@ -104,7 +104,10 @@ extension TVViewModel {
         }
     }
 
-    var aerialItem: StoreItem { StoreItem.aerial(sdkInt) }
+    var aerialItem: StoreItem {
+        let item = StoreItem.aerial(sdkInt)
+        return feed?.apply(item) ?? item
+    }
 
     var aerialHome: HomeComponent? {
         desktopReport?.candidates.first { $0.package == aerialItem.package }

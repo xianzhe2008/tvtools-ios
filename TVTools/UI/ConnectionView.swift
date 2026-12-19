@@ -173,9 +173,6 @@ extension ContentView {
                         if !vm.hasRequestedInstaller {
                             Button("在电视上确认安装") { vm.requestSavedInstall() }
                                 .buttonStyle(.borderedProminent).disabled(!vm.isConnected || vm.isBusy)
-                        } else {
-                            Text("如未显示弹窗，请用电视文件管理器打开上面的 APK。")
-                                .font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }

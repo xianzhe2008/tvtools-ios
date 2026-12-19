@@ -7,6 +7,8 @@ extension ContentView {
         ScrollView(showsIndicators: false) {
             LazyVStack(spacing: 16) {
                 if !vm.installPhase.isEmpty || !vm.installError.isEmpty { installProgressCard }
+                updatesPanel
+                displayPanel
                 panel {
                     SectionHeader(title: "Shell 命令", subtitle: "高级玩家通道")
                     GlassField(placeholder: "如 getprop ro.product.model", text: $vm.command, symbol: "terminal.fill")
@@ -122,7 +124,7 @@ extension ContentView {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.3.1") · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.4.0") · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }

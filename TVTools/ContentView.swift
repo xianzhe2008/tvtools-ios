@@ -3,7 +3,9 @@ import UIKit
 import UniformTypeIdentifiers
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject var vm = TVViewModel()
+    @AppStorage("tvtools.autoFeed") var autoUpdate = true
     @State var tab = 0
     @State var showingFilePicker = false
     @State var localAPK: URL?
@@ -57,6 +59,10 @@ struct ContentView: View {
     private var shell: some View {
         pages
         .preferredColorScheme(.dark)
+        .onChange(of: scenePhase) { _, phase in vm.sceneChanged(phase) }
+        .task(id: autoUpdate) {
+            if autoUpdate { await vm.checkUpdates() }
+        }
         .buttonStyle(LiquidPress())
         .scrollDismissesKeyboard(.interactively)
         .toolbar {
@@ -199,6 +205,10 @@ struct ContentView: View {
                 }
             }
             Spacer()
+            if vm.hasUpdate && tab != 4 {
+                Button { tab = 4 } label: { Label("新版", systemImage: "arrow.down.circle.fill").font(.caption.bold()) }
+                    .buttonStyle(.bordered).tint(.mint)
+            }
             if vm.isBusy { ProgressView().tint(.cyan) }
         }
         .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 8)

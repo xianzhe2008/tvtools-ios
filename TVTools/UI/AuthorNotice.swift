@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct AuthorNotice: View {
-    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "4.3.1"
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "4.4.0"
     static let source = URL(string: "https://github.com/xianzhe2008/tvtools-ios")!
     let acknowledge: () -> Void
 

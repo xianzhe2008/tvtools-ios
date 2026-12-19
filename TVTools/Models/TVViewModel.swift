@@ -6,9 +6,19 @@ import CryptoKit
 @MainActor
 final class TVViewModel: ObservableObject {
     @Published var ipAddress = UserDefaults.standard.string(forKey: "tv_ip") ?? ""
+    @Published var checkingUpdates = false
+    @Published var updateNote = "可手动检查"
+    @Published var displayNote = ""
+    @Published var feed: UpdateFeed? = UserDefaults.standard.data(forKey: TVViewModel.feedKey).flatMap { try? UpdateFeed.decode($0) }
     @Published var status = "未连接"
     @Published var isConnected = false
-    @Published var isBusy = false
+    var sessionHost: String?
+    var needsResume = false
+    var resumeTask: Task<Void, Never>?
+    var backgroundTime: UIBackgroundTaskIdentifier = .invalid
+    @Published var isBusy = false {
+        didSet { if !isBusy { finishBackgroundTime() } }
+    }
     @Published var command = ""
     @Published var packages: [String] = []
     @Published var disabledPackages: [String] = []
@@ -182,9 +192,10 @@ final class TVViewModel: ObservableObject {
         let host = (hostInput ?? ipAddress).trimmingCharacters(in: .whitespaces)
         guard !host.isEmpty else { appendLog("先填电视 IP，或点扫描找电视"); return }
         stopScan()
+        if sessionHost != host { sessionHost = nil; needsResume = false; resumeTask?.cancel() }
         let resumeDelivery = pendingDelivery && deliveryHost == host
         if !resumeDelivery { resetDelivery(); deniedInSession = false }
-        settingsNote = ""
+        settingsNote = ""; displayNote = ""
         isConnected = false
         ipAddress = host
         UserDefaults.standard.set(host, forKey: "tv_ip")
@@ -203,6 +214,7 @@ final class TVViewModel: ObservableObject {
                 CrashLog.write("client.connect 返回成功，准备更新 UI 已连接状态")
                 syncConnection()
                 guard isConnected else { throw ADBError.notConnected }
+                sessionHost = host
                 if resumeDelivery && client.deviceBanner != deliveryBanner {
                     resetDelivery()
                     deniedInSession = false
@@ -224,7 +236,8 @@ final class TVViewModel: ObservableObject {
     }
     func disconnect() {
         guard !isBusy, !keyDraining, !sendingSettings else { appendLog("请等当前操作完成再断开"); return }
-        client.disconnect(); resetDelivery(); isConnected = false; status = "未连接"
+        sessionHost = nil; needsResume = false; resumeTask?.cancel()
+        client.disconnect(); resetDelivery(); displayNote = ""; settingsNote = ""; isConnected = false; status = "未连接"
         aerialVersion = ""; desktopReport = nil; desktopStatus = ""; pendingKeys = []
         appendLog("已断开。用完记得在电视上关网络调试。")
     }
