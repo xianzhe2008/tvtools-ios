@@ -1089,13 +1089,13 @@ final class TVViewModel: ObservableObject {
                     // 桌面本体不是设置入口，排除，避免把灵控桌面当设置打开
                     if c.hasPrefix("com.tcl.cyberui/") { continue }
                     candidates.append(c)
-                    appendLog("设置候选[\(source)]: \(c)")
+                    self.appendLog("设置候选[\(source)]: \(c)")
                 }
             }
             let resolve: @MainActor (String, String) async -> [String] = { label, cmd in
-                let out = (try? await client.shell(cmd)) ?? ""
-                let comps = parseActivityComponents(out)
-                appendLog("解析[\(label)]: \(comps.isEmpty ? "无（\(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))）" : comps.joined(separator: ", "))")
+                let out = (try? await self.client.shell(cmd)) ?? ""
+                let comps = self.parseActivityComponents(out)
+                self.appendLog("解析[\(label)]: \(comps.isEmpty ? "无（\(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))）" : comps.joined(separator: ", "))")
                 return comps
             }
             // 1) 全局标准入口多种 action/category（只读解析）
@@ -1401,7 +1401,8 @@ struct GlassField: View {
     }
 }
 
-// MARK: - 底部标签栏（固定尺寸背景 pill 移动；图标文字不缩放/不拉伸/无色散滤镜）
+// MARK: - 底部标签栏（液态玻璃透镜：透明透镜罩住图标，长按凸起、滑动拉伸、边缘折射高光；
+// 图标文字固定尺寸不缩放不拉伸不重叠，形变只发生在透镜层）
 struct LiquidTabBar: View {
     @Binding var tab: Int
     var onSelect: (Int) -> Void
@@ -1409,21 +1410,35 @@ struct LiquidTabBar: View {
                          ("遥控", "appletvremote.gen4.fill"), ("更多", "ellipsis")]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragIndex: Int? = nil
+    @State private var dragCenterX: CGFloat? = nil
+    @State private var stretch: CGFloat = 1
+    @State private var lastDragX: CGFloat? = nil
+    @State private var lastDragTime: Date? = nil
     private let pad: CGFloat = 6
     private let barHeight: CGFloat = 62
+    private var pressing: Bool { dragCenterX != nil && !reduceMotion }
 
     var body: some View {
         GeometryReader { geo in
             let itemW = (geo.size.width - pad * 2) / CGFloat(items.count)
             let active = dragIndex ?? tab
+            let restCenter = pad + itemW * (CGFloat(tab) + 0.5)
+            let firstCenter = pad + itemW * 0.5
+            let lastCenter = pad + itemW * (CGFloat(items.count) - 0.5)
+            let lensCenter = dragCenterX.map { min(max($0, firstCenter), lastCenter) } ?? restCenter
+            let lensW = (itemW - 2) * (pressing ? stretch : 1)
+            let lensH = pressing ? (barHeight - 6) * 1.34 : barHeight - 10
             ZStack(alignment: .leading) {
-                // 固定尺寸背景 pill，只移动位置
+                // 栏体
                 Capsule()
-                    .fill(Color.white.opacity(0.16))
-                    .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 0.8))
-                    .frame(width: itemW - 4, height: barHeight - pad * 2)
-                    .offset(x: pad + itemW * CGFloat(active) + 2)
-                    .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.85), value: active)
+                    .fill(.ultraThinMaterial)
+                    .background(Color(red: 0.05, green: 0.06, blue: 0.12).opacity(0.55), in: Capsule())
+                    .overlay(Capsule().stroke(
+                        LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.08), .white.opacity(0.18)],
+                                       startPoint: .top, endPoint: .bottom), lineWidth: 0.8))
+                    .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                    .frame(width: geo.size.width, height: barHeight)
+                // 图标文字层：固定尺寸，永不缩放/拉伸
                 HStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.offset) { i, item in
                         VStack(spacing: 2.5) {
@@ -1435,32 +1450,84 @@ struct LiquidTabBar: View {
                         .contentShape(Rectangle())
                     }
                 }
+                .padding(.horizontal, pad)
+                // 液态玻璃透镜层：罩在图标之上，长按凸起溢出栏高，滑动横向拉伸
+                lens
+                    .frame(width: lensW, height: lensH)
+                    .offset(x: lensCenter - lensW / 2, y: pressing ? -5 : 0)
+                    .animation(reduceMotion ? .easeOut(duration: 0.15)
+                               : .spring(response: 0.30, dampingFraction: 0.76), value: lensCenter)
+                    .animation(reduceMotion ? .easeOut(duration: 0.15)
+                               : .spring(response: 0.34, dampingFraction: 0.70), value: lensH)
+                    .animation(reduceMotion ? .easeOut(duration: 0.15)
+                               : .spring(response: 0.28, dampingFraction: 0.78), value: lensW)
+                    .allowsHitTesting(false)
             }
             .frame(width: geo.size.width, height: barHeight)
-            .background(.ultraThinMaterial, in: Capsule())
-            .background(Color(red: 0.05, green: 0.06, blue: 0.12).opacity(0.55), in: Capsule())
-            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
-            .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
             .contentShape(Capsule())
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         let idx = index(at: value.location.x, itemW: itemW)
-                        if dragIndex != nil, dragIndex != idx {
+                        if dragCenterX == nil {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } else if dragIndex != idx {
                             UISelectionFeedbackGenerator().selectionChanged()
                         }
+                        // 滑动速度 → 横向拉伸量（只拉透镜，不动图标）
+                        let now = Date()
+                        if let lx = lastDragX, let lt = lastDragTime {
+                            let dt = max(now.timeIntervalSince(lt), 0.001)
+                            let v = abs(value.location.x - lx) / CGFloat(dt)
+                            stretch = reduceMotion ? 1 : min(1 + v / 2600, 1.38)
+                        }
+                        lastDragX = value.location.x
+                        lastDragTime = now
+                        dragCenterX = value.location.x
                         dragIndex = idx
                     }
                     .onEnded { value in
                         let idx = index(at: value.location.x, itemW: itemW)
+                        dragCenterX = nil
                         dragIndex = nil
+                        stretch = 1
+                        lastDragX = nil
+                        lastDragTime = nil
                         tab = idx
                         onSelect(idx)
                     }
             )
         }
         .frame(height: barHeight)
-        .padding(.horizontal, 16).padding(.bottom, 8).padding(.top, 4)
+        .padding(.horizontal, 16).padding(.bottom, 10).padding(.top, 8)
+    }
+
+    /// 透明玻璃透镜：iOS 26 真 glassEffect 折射罩住图标；iOS 18 超薄材质+高光模拟。
+    /// 边缘折射高光用角向渐变描边（青/白/粉细边），顶部一道镜面高光。
+    @ViewBuilder
+    private var lens: some View {
+        ZStack {
+            if #available(iOS 26.0, *) {
+                Capsule().fill(Color.clear)
+                    .glassEffect(.clear, in: Capsule())
+            } else {
+                Capsule().fill(.ultraThinMaterial)
+                    .background(LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.06), .white.opacity(0.14)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing), in: Capsule())
+            }
+            // 顶部镜面高光
+            Capsule()
+                .fill(LinearGradient(colors: [.white.opacity(pressing ? 0.38 : 0.24), .white.opacity(0)],
+                                     startPoint: .top, endPoint: .center))
+                .padding(.horizontal, 7).padding(.top, 3).padding(.bottom, 16)
+            // 边缘折射细边
+            Capsule().stroke(
+                AngularGradient(colors: [.white.opacity(0.85), .cyan.opacity(0.35), .white.opacity(0.12),
+                                         .pink.opacity(0.35), .white.opacity(0.85)],
+                                center: .center),
+                lineWidth: pressing ? 1.3 : 0.9)
+        }
+        .shadow(color: .black.opacity(pressing ? 0.38 : 0.18), radius: pressing ? 16 : 8, y: pressing ? 8 : 3)
     }
 
     private func index(at x: CGFloat, itemW: CGFloat) -> Int {
