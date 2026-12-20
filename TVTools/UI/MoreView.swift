@@ -55,10 +55,10 @@ extension ContentView {
                     GhostButton(title: "一键清理缓存", symbol: "sparkles", disabled: !vm.isConnected || vm.isBusy) { vm.maintenance("trim") }
                 }
                 panel {
-                    SectionHeader(title: "批量清理 / 导出", subtitle: "广告预装一键停用，清单可分享")
+                    SectionHeader(title: "广告组件 / 导出", subtitle: "已匹配 \(vm.batchCandidates.count) 项，操作前可核对包名")
                     HStack(spacing: 10) {
-                        PrimaryButton(title: "批量停用可删预装", symbol: "wand.and.stars", colors: [.orange, .red],
-                                      disabled: !vm.isConnected || vm.isBusy || vm.packages.isEmpty) { showBatchConfirm = true }
+                        PrimaryButton(title: "核对并停用", symbol: "wand.and.stars", colors: [.orange, .red],
+                                      disabled: !vm.isConnected || vm.isBusy || vm.batchCandidates.isEmpty) { showBatchConfirm = true }
                         GhostButton(title: "导出应用清单", symbol: "square.and.arrow.up",
                                     disabled: vm.packages.isEmpty) { vm.makeExport() }
                     }
@@ -68,7 +68,11 @@ extension ContentView {
                                 .font(.system(size: 15, weight: .semibold)).foregroundStyle(.cyan)
                         }
                     }
-                    Text("先在应用页列出全部应用。批量只停用标为可删的，受保护包跳过，停用可恢复。")
+                    if !vm.adBackup.isEmpty {
+                        GhostButton(title: "恢复本次停用的组件", symbol: "arrow.uturn.backward", disabled: vm.isBusy || !vm.isConnected) { showUndoAds = true }
+                    }
+                    if !vm.adStatus.isEmpty { Text(vm.adStatus).font(.footnote).foregroundStyle(.mint) }
+                    Text("只处理已知广告组件，保留原厂桌面。恢复记录限本次连接，重连后可到「应用」手动启用。无法保证移除固件开机广告或视频内广告。")
                         .font(.caption).foregroundStyle(.white.opacity(0.5))
                 }
                 panel {
@@ -124,7 +128,7 @@ extension ContentView {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.4.2") · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.4.3") · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }
@@ -135,6 +139,8 @@ extension ContentView {
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .foregroundStyle(.mint)
                     }
+                    Link("清理思路参考 · CleanYourTV", destination: URL(string: "https://github.com/Gathin23/cleanyourtv")!)
+                        .font(.caption).foregroundStyle(.mint)
                     Link("Aerial 项目与许可", destination: URL(string: "https://github.com/pengchujin/aerial-tv")!)
                         .font(.caption).foregroundStyle(.mint)
                     Link("TV Desktop 项目与许可", destination: URL(string: TVDesktopRelease.repository)!)

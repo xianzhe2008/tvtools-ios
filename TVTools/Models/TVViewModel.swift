@@ -23,6 +23,8 @@ final class TVViewModel: ObservableObject {
     @Published var packages: [String] = []
     @Published var disabledPackages: [String] = []
     @Published var disabledPackageSet: Set<String> = []
+    @Published var adBackup: [String: Int] = [:]
+    @Published var adStatus = ""
     @Published var searchText = ""
     // These are iPhone-only shortcut settings, never TV package changes.
     @Published var shortcutPackages: [String] = UserDefaults.standard.stringArray(forKey: "tv_quick_apps") ?? []
@@ -194,6 +196,7 @@ final class TVViewModel: ObservableObject {
         guard !host.isEmpty else { appendLog("先填电视 IP，或点扫描找电视"); return }
         stopScan()
         if sessionHost != host { sessionHost = nil; needsResume = false; resumeTask?.cancel() }
+        adBackup = [:]; adStatus = ""
         let resumeDelivery = pendingDelivery && deliveryHost == host
         if !resumeDelivery { resetDelivery(); deniedInSession = false }
         settingsNote = ""; displayNote = ""
@@ -238,6 +241,7 @@ final class TVViewModel: ObservableObject {
     func disconnect() {
         guard !isBusy, !keyDraining, !sendingSettings else { appendLog("请等当前操作完成再断开"); return }
         sessionHost = nil; needsResume = false; resumeTask?.cancel()
+        adBackup = [:]; adStatus = ""
         client.disconnect(); resetDelivery(); displayNote = ""; settingsNote = ""; isConnected = false; status = "未连接"
         aerialVersion = ""; desktopReport = nil; desktopStatus = ""; pendingKeys = []
         appendLog("已断开。用完记得在电视上关网络调试。")

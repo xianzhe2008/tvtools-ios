@@ -68,6 +68,10 @@ extension ContentView {
                 Spacer()
                 Text(item.version).font(.caption.monospaced())
             }
+            if APKStorage.bundled(item.package, hash: item.hash, bytes: item.bytes) != nil {
+                Label("已内置 · 同一局域网即可传给电视", systemImage: "checkmark.circle.fill")
+                    .font(.caption.bold()).foregroundStyle(.mint)
+            }
             Text(vm.aerialSummary).font(.subheadline.weight(.medium)).fixedSize(horizontal: false, vertical: true)
             if vm.isConnected && vm.aerialPresent {
                 PrimaryButton(title: "打开 Aerial 试用", symbol: "play.fill", colors: [.mint, .cyan],
@@ -88,7 +92,7 @@ extension ContentView {
                     vm.fetch(item, mode: .deploy)
                 }
             }
-            Text("下载校验后交给电视安装器。支持的 TCL 机型直接写入安装会话，成功时可能没有弹窗。若电视要求确认，请看电视屏幕。")
+            Text("核对 APK 后交给电视安装器。支持的 TCL 机型直接写入安装会话，成功时可能没有弹窗。若电视要求确认，请看电视屏幕。")
                 .font(.footnote).lineSpacing(4)
             Text("保留原厂桌面。部分电视限制更换主页，固件开机广告可能仍会出现。")
                 .font(.caption).foregroundStyle(.secondary)

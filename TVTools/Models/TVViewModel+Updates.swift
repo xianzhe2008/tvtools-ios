@@ -2,7 +2,7 @@ import Foundation
 
 extension TVViewModel {
     static let feedKey = "tvtools.feed.v1"
-    static var buildNumber: Int { Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 33 }
+    static var buildNumber: Int { Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 34 }
     var hasUpdate: Bool { (feed?.build ?? 0) > Self.buildNumber }
     var storeItems: [StoreItem] { StoreItem.items.map { feed?.apply($0) ?? $0 } }
     func checkUpdates(manual: Bool = false) async {

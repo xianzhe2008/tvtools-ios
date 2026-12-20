@@ -482,6 +482,13 @@ extension TVViewModel {
                     if await verifyChange(pkg) { return }
                 }
             }
+            if out.lowercased().contains("disable install launcher app not signature by tcl") {
+                receipt = "电视固件要求桌面具有 TCL 签名"
+                installError = "电视明确拒绝了这个桌面。已保留原厂桌面，请勿停用。"
+                installSubmitted = false
+                savedPath = ""
+                return
+            }
             receipt = out.contains("Failure") || out.contains("INSTALL_FAILED") ? "电视安装失败" : "安装未确认 · 未自动重试"
             throw DeliveryError("电视未确认安装。\(out.isEmpty ? "没有返回结果，请在电视核对。" : String(out.prefix(140)))")
         }
@@ -570,6 +577,105 @@ extension TVViewModel {
                           export: export, mode: mode)
     }
 
+    private func downloadAPK(_ url: URL, app: CatalogApp) async throws -> (URL, Int64) {
+        try Task.checkCancellation()
+        let dl = APKDownloader(); downloader = dl; isDownloading = true
+        dl.onProgress = { [weak self, weak dl] written, expected in
+            Task { @MainActor in
+                guard let self, let dl, self.isDownloading, self.downloader === dl else { return }
+                let now = Date()
+                if expected <= 0 || written < expected,
+                   now.timeIntervalSince(self.lastProgressUI) < 0.12 { return }
+                self.lastProgressUI = now
+                self.progressSentBytes = written
+                self.progressTotalBytes = expected > 0 ? expected : 0
+                self.progress = expected > 0 ? Double(written) / Double(expected) : 0
+                self.installPhase = expected > 0
+                    ? "正在下载 \(app.name)（已收 \(written / 1024)KB / 共 \(expected / 1024)KB）…"
+                    : "正在下载 \(app.name)（已收 \(written / 1024)KB）…"
+            }
+        }
+        defer { isDownloading = false; downloader = nil }
+        let (file, response) = try await dl.download(from: url)
+        guard let http = response as? HTTPURLResponse, response.url?.scheme == "https",
+              http.statusCode == 200 else {
+            try? FileManager.default.removeItem(at: file)
+            throw URLError(.badServerResponse)
+        }
+        appendLog("下载响应 HTTP \(http.statusCode)，预期长度 \(response.expectedContentLength)")
+        return (file, response.expectedContentLength)
+    }
+
+    private func verifiedCopy(_ downloadedURL: URL, to tempURL: URL, length: Int64,
+                              expectedSHA256: String?, expectedBytes: Int?) async throws -> String {
+        installPhase = "正在核对 APK 大小和 SHA-256…"
+        return try await Task.detached(priority: .userInitiated) {
+            let file = try FileHandle(forReadingFrom: downloadedURL)
+            defer { try? file.close() }
+            var sha = SHA256()
+            var bytes = 0
+            while let chunk = try file.read(upToCount: 512 * 1024), !chunk.isEmpty {
+                if bytes == 0 && !chunk.starts(with: [0x50,0x4b,0x03,0x04]) {
+                    throw DeliveryError("下载内容不是 APK 文件")
+                }
+                bytes += chunk.count
+                try Task.checkCancellation()
+                sha.update(data: chunk)
+            }
+            guard bytes > 4, bytes <= 512 * 1024 * 1024,
+                  length <= 0 || Int64(bytes) == length,
+                  expectedBytes == nil || expectedBytes == bytes else {
+                throw DeliveryError("APK 长度异常，已停止")
+            }
+            let value = sha.finalize().map { String(format: "%02x", $0) }.joined()
+            if let expectedSHA256, expectedSHA256 != value { throw DeliveryError("SHA-256 校验失败，已停止") }
+            try FileManager.default.copyItem(at: downloadedURL, to: tempURL)
+            return value
+        }.value
+    }
+
+    private func prepareAPK(_ app: CatalogApp, url: URL, tempURL: URL, hash: String?, bytes: Int?) async throws -> String {
+        let cache = APKStorage.cache(hash)
+        if let bundled = APKStorage.bundled(app.package, hash: hash, bytes: bytes) {
+            appendLog("使用内置离线包 \(bundled.lastPathComponent)，无需访问下载站")
+            return try await verifiedCopy(bundled, to: tempURL, length: -1, expectedSHA256: hash, expectedBytes: bytes)
+        }
+        if let cache, FileManager.default.fileExists(atPath: cache.path) {
+            do {
+                appendLog("复核本机已下载的 \(app.name)")
+                return try await verifiedCopy(cache, to: tempURL, length: -1, expectedSHA256: hash, expectedBytes: bytes)
+            } catch let error as DeliveryError {
+                appendLog("缓存无效 \(error.localizedDescription)，重新下载")
+                try? FileManager.default.removeItem(at: cache)
+            }
+        }
+        var result: (URL, Int64)
+        do {
+            result = try await downloadAPK(url, app: app)
+        } catch {
+            try Task.checkCancellation()
+            guard let bytes, hash != nil, APKSource.metadata(for: url) != nil else { throw error }
+            appendLog("原下载地址不可用 \(error.localizedDescription)，改查 GitHub 发布接口")
+            installPhase = "正在从发布接口查找同一版本…"
+            do {
+                let alternate = try await APKStorage.alternative(url, expected: bytes)
+                result = try await downloadAPK(alternate, app: app)
+            } catch {
+                try Task.checkCancellation()
+                appendLog("备用下载失败 \(error.localizedDescription)")
+                throw DeliveryError("两个下载入口都不可用。可在「桌面」从「文件」选择可信的本地 APK。")
+            }
+        }
+        let (file, length) = result
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Task.checkCancellation()
+        let verified = try await verifiedCopy(file, to: tempURL, length: length, expectedSHA256: hash, expectedBytes: bytes)
+        if let cache, let bytes, bytes <= 128 * 1_048_576 {
+            await Task.detached(priority: .utility) { try? APKStorage.remember(file, at: cache) }.value
+        }
+        return verified
+    }
+
     func installCatalogApp(_ app: CatalogApp, setHome: Bool, expectedSHA256: String? = nil, expectedBytes: Int? = nil, export: Bool = false, mode: DeliveryPolicy.Mode = .direct) {
         guard export || isConnected, AndroidIdentifier.validPackage(app.package) else { installError = "请连接电视并检查包名"; return }
         guard !isBusy else { installError = "已有任务在进行，等它完成或先取消。"; return }
@@ -580,7 +686,7 @@ extension TVViewModel {
             deliveryBanner = client.deviceBanner
         }
         installPhase = "正在下载 \(app.name)…"
-        appendLog("下载 \(app.name) …")
+        appendLog("准备 \(app.name) …")
         installTask = Task {
             let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("tvtools-\(UUID().uuidString).apk")
             do {
@@ -591,58 +697,7 @@ extension TVViewModel {
                     guard let all else { throw DeliveryError("无法确定是否已安装该桌面；先刷新应用清单") }
                     if all.contains(app.package) { try await requireFallback(for: app.package) }
                 }
-                let dl = APKDownloader(); downloader = dl; isDownloading = true
-                dl.onProgress = { [weak self, weak dl] written, expected in
-                    Task { @MainActor in
-                        guard let self, let dl, self.isDownloading, self.downloader === dl else { return }
-                        let now = Date()
-                        if expected <= 0 || written < expected,
-                           now.timeIntervalSince(self.lastProgressUI) < 0.12 { return }
-                        self.lastProgressUI = now
-                        self.progressSentBytes = written
-                        self.progressTotalBytes = expected > 0 ? expected : 0
-                        self.progress = expected > 0 ? Double(written) / Double(expected) : 0
-                        self.installPhase = expected > 0
-                            ? "正在下载 \(app.name)（已收 \(written / 1024)KB / 共 \(expected / 1024)KB）…"
-                            : "正在下载 \(app.name)（已收 \(written / 1024)KB）…"
-                    }
-                }
-                let (downloadedURL, response) = try await dl.download(from: url)
-                defer { try? FileManager.default.removeItem(at: downloadedURL) }
-                try Task.checkCancellation()
-                isDownloading = false; downloader = nil
-                if response.url?.scheme != "https" { throw DeliveryError("官方 APK 下载未使用 HTTPS") }
-                if let http = response as? HTTPURLResponse {
-                    appendLog("下载响应 HTTP \(http.statusCode)，类型 \(http.mimeType ?? "未知")，预期长度 \(http.expectedContentLength)")
-                    guard (200..<300).contains(http.statusCode) else {
-                        throw NSError(domain: "TVTools", code: http.statusCode,
-                                      userInfo: [NSLocalizedDescriptionKey: "服务器返回 HTTP \(http.statusCode)，不是 APK 文件"])
-                    }
-                }
-                installPhase = "正在校验 \(app.name)…"
-                let length = response.expectedContentLength
-                let hash = try await Task.detached(priority: .userInitiated) {
-                    let file = try FileHandle(forReadingFrom: downloadedURL)
-                    defer { try? file.close() }
-                    var sha = SHA256()
-                    var bytes = 0
-                    while let chunk = try file.read(upToCount: 512 * 1024), !chunk.isEmpty {
-                        if bytes == 0 && !chunk.starts(with: [0x50,0x4b,0x03,0x04]) {
-                            throw DeliveryError("下载内容不是 APK 文件")
-                        }
-                        bytes += chunk.count
-                        sha.update(data: chunk)
-                    }
-                    guard bytes > 4, bytes <= 512 * 1024 * 1024,
-                          length <= 0 || Int64(bytes) == length,
-                          expectedBytes == nil || expectedBytes == bytes else {
-                        throw DeliveryError("APK 长度异常，已停止")
-                    }
-                    let value = sha.finalize().map { String(format: "%02x", $0) }.joined()
-                    if let expectedSHA256, expectedSHA256 != value { throw DeliveryError("SHA-256 校验失败，已停止") }
-                    try FileManager.default.moveItem(at: downloadedURL, to: tempURL)
-                    return value
-                }.value
+                let hash = try await prepareAPK(app, url: url, tempURL: tempURL, hash: expectedSHA256, bytes: expectedBytes)
                 try Task.checkCancellation()
                 appendLog("SHA-256 \(hash) " + (expectedSHA256 == nil ? "无发布方校验值" : "与发布值一致"))
                 if export {

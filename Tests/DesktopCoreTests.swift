@@ -9,6 +9,22 @@ struct DesktopCoreTests {
 
     static func main() async {
         let factory = HomeComponent("com.vendor.launcher/.Main")!
+        let pinned = StoreItem.aerial(28)
+        let lite = StoreItem.aerial(19)
+        require(APKSource.resource(pinned.package, hash: pinned.hash, bytes: pinned.bytes) == "aerial-standard", "SDK 28 bundled Aerial")
+        require(APKSource.resource(lite.package, hash: lite.hash, bytes: lite.bytes) == "aerial-lite", "SDK 19 bundled Lite")
+        require(APKSource.resource(pinned.package, hash: lite.hash, bytes: pinned.bytes) == nil, "no silent substitution when digest changes")
+        require(APKSource.resource(lite.package, hash: lite.hash, bytes: 1) == nil, "no invalid offline length")
+        require(APKSource.metadata(for: URL(string: pinned.url)!)?.absoluteString == "https://api.github.com/repos/pengchujin/aerial-tv/releases/tags/v2.33", "fixed GitHub API fallback")
+        require(APKSource.metadata(for: URL(string: "https://invalid.example/u/r/releases/download/tag/a.apk")!) == nil, "reject unknown endpoint")
+        require(AdReview.state("User 0: installed=true hidden=false enabled=0 enabledComponents:") == 0, "default app state")
+        require(AdReview.state("User 10: enabled=0") == nil, "do not affect another user")
+        require(AdReview.state("User 0: enabled=3\nUser 0: enabled=1") == nil, "ambiguous original state")
+        require(AdReview.restoreCommand("com.tcl.bootad", previous: 0, current: 3) == "pm default-state --user 0 com.tcl.bootad", "restore default")
+        require(AdReview.restoreCommand("com.tcl.ads", previous: 1, current: 3) == "pm enable --user 0 com.tcl.ads", "restore explicit enable")
+        require(AdReview.restoreCommand("com.tcl.ads", previous: 3, current: 3) == nil, "never restore a pre-disabled app")
+        require(AdReview.restoreCommand("com.tcl.cyberui", previous: 0, current: 3) == nil, "keep TCL stock launcher")
+        require(!AdReview.known.contains("com.thirdparty.push"), "no heuristic batch changes")
         let official = HomeComponent("com.gathin.tvhome/.MainActivity")!
         require(factory == HomeComponent("com.vendor.launcher/com.vendor.launcher.Main"), "canonical component")
         require(HomeComponent("android/com.android.internal.app.ResolverActivity") == nil, "framework resolver excluded")

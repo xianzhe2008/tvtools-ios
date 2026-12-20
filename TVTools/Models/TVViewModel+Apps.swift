@@ -67,32 +67,65 @@ extension TVViewModel {
         }
     }
 
-    /// 去广告停用候选：只含明确标「可删」且非关键包；设置/安装器/原厂桌面/输入法等永不入选。
-    /// 停用可逆（应用页点启用恢复），执行前 UI 逐项列出并经用户确认；不承诺去掉所有广告。
     var batchCandidates: [String] {
-        return packages.filter { pkg in
-            PackageInfo.meta(for: pkg).advice == "可删"
-                && !disabledPackages.contains(pkg)
-                && !Self.isProtectedPackage(pkg)
-                && !(desktopReport?.protectedPackages.contains(pkg) ?? false)
+        packages.filter { pkg in
+            AdReview.known.contains(pkg) && !disabledPackageSet.contains(pkg) &&
+            !Self.isProtectedPackage(pkg) && !(desktopReport?.protectedPackages.contains(pkg) ?? false)
         }
     }
-    func batchDisable() {
-        guard isConnected, !isBusy else { return }
-        let list = batchCandidates
-        guard !list.isEmpty else { appendLog("没有可批量停用的广告预装"); return }
+
+    private func appState(_ pkg: String) async throws -> Int? {
+        guard AdReview.known.contains(pkg) else { return nil }
+        return AdReview.state(try await client.shellOnce("dumpsys package \(pkg) | grep 'User 0:'"))
+    }
+
+    func batchDisable(restore: Bool = false) {
+        guard isConnected, !isBusy, let host = client.connectedHost else { return }
+        let banner = client.deviceBanner
+        let requested = restore ? adBackup.keys.sorted() : batchCandidates
+        guard !requested.isEmpty else { return }
         isBusy = true
+        adStatus = "正在核对系统应用和主页…"
         Task {
-            defer { isBusy = false }
+            defer { isBusy = false; syncConnection() }
             await inspectDesktops()
-            guard let report = desktopReport, report.canChangeApps else {
-                appendLog("无法确认 HOME 清单，取消批量停用"); return
+            guard let report = desktopReport, report.canChangeApps, let system = report.systemPackages,
+                  let enabled = report.enabledPackages else {
+                adStatus = "电视没有返回完整的应用与主页清单，已停止。"
+                return
             }
-            for pkg in list where !report.protectedPackages.contains(pkg) && !Self.isProtectedPackage(pkg) {
-                let out = (try? await client.shell("pm disable-user --user 0 \(pkg)")) ?? ""
-                appendLog("停用 \(pkg): \(out.isEmpty ? "(无输出)" : out)")
+            var completed = 0
+            do {
+                for pkg in requested where AdReview.known.contains(pkg) && system.contains(pkg) &&
+                    !report.protectedPackages.contains(pkg) && !Self.isProtectedPackage(pkg) {
+                    guard client.connectedHost == host, client.deviceBanner == banner else { throw ADBError.notConnected }
+                    guard let state = try await appState(pkg) else { continue }
+                    let command: String
+                    if restore {
+                        guard let previous = adBackup[pkg],
+                              let restoreCommand = AdReview.restoreCommand(pkg, previous: previous, current: state)
+                        else { continue }
+                        command = restoreCommand
+                    } else {
+                        guard enabled.contains(pkg), state == 0 || state == 1 else { continue }
+                        adBackup[pkg] = state
+                        command = "pm disable-user --user 0 \(pkg)"
+                    }
+                    guard client.connectedHost == host, client.deviceBanner == banner else { throw ADBError.notConnected }
+                    _ = try await client.shellOnce(command)
+                    let now = try await appState(pkg)
+                    appendLog("\(restore ? "恢复" : "停用") \(pkg) · 原状态 \(state) · 复核 \(now.map { String($0) } ?? "未知")")
+                    if restore {
+                        if now == adBackup[pkg] { adBackup.removeValue(forKey: pkg); completed += 1 }
+                    } else if now == 3 { completed += 1 }
+                    else if now == state { adBackup.removeValue(forKey: pkg) }
+                }
+                try await refreshPackages()
+                adStatus = "已核实\(restore ? "恢复" : "停用") \(completed)/\(requested.count) 项。其余未操作或未确认。"
+            } catch {
+                adStatus = "操作中断，已核实 \(completed) 项。请检查应用列表，未自动重试。"
+                appendLog(error.localizedDescription)
             }
-            try? await refreshPackages()
         }
     }
 

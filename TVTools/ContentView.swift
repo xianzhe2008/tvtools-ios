@@ -12,6 +12,7 @@ struct ContentView: View {
     @State var showingAppreciation = false
     @State var pendingAction: (String, String)?
     @State var pendingCatalog: (CatalogApp, Bool)?
+    @State var showUndoAds = false
     @State var showBatchConfirm = false
     @State var showRestoreConfirm = false
     @State var storePage = 0
@@ -117,13 +118,17 @@ struct ContentView: View {
         } message: {
             Text(pendingAction.map { "\($0.1) \($0.0)\n\(PackageInfo.meta(for: $0.0).name) · 建议：\(PackageInfo.meta(for: $0.0).advice)\n警告：若这是唯一原厂桌面，动完主页键无处可去、黑屏反复闪，小米等机型尤其别动原厂桌面。先装好替代桌面。停用≠卸载，停用被拒绝不会自动改卸载。" } ?? "")
         }
-        .alert("批量停用广告预装？", isPresented: $showBatchConfirm) {
+        .alert("停用这些广告组件？", isPresented: $showBatchConfirm) {
             Button("取消", role: .cancel) {}
-            Button("全部停用", role: .destructive) { vm.batchDisable() }
+            Button("停用", role: .destructive) { vm.batchDisable() }
         } message: {
-            Text("将停用以下 \(vm.batchCandidates.count) 个标为可删的预装（受保护包已跳过，停用可恢复）：\n" +
-                 vm.batchCandidates.prefix(15).map { "· \(PackageInfo.meta(for: $0).name)" }.joined(separator: "\n") +
-                 (vm.batchCandidates.count > 15 ? "\n…等共 \(vm.batchCandidates.count) 个" : ""))
+            Text("仅对可核实原状态的系统组件操作。可能影响电视功能。\n" + vm.batchCandidates.joined(separator: "\n"))
+        }
+        .alert("恢复本次停用的组件？", isPresented: $showUndoAds) {
+            Button("取消", role: .cancel) {}
+            Button("恢复") { vm.batchDisable(restore: true) }
+        } message: {
+            Text(vm.adBackup.keys.sorted().joined(separator: "\n"))
         }
         .alert("还原原厂桌面？", isPresented: $showRestoreConfirm) {
             Button("取消", role: .cancel) {}

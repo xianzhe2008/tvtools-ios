@@ -292,3 +292,44 @@ struct StoreItem: Identifiable {
     ]
     static func aerial(_ api: Int) -> StoreItem { items[(14...20).contains(api) ? 1 : 0] }
 }
+
+enum APKSource {
+    static func resource(_ package: String, hash: String?, bytes: Int?) -> String? {
+        guard let item = StoreItem.items.first(where: { $0.package == package }),
+              item.hash == hash, item.bytes == bytes else { return nil }
+        switch package {
+        case "app.orchard.tv": return "aerial-standard"
+        case "app.orchard.tv.lite": return "aerial-lite"
+        default: return nil
+        }
+    }
+
+    static func metadata(for url: URL) -> URL? {
+        let p = url.pathComponents
+        guard url.scheme == "https", url.host == "github.com", p.count == 7,
+              p[3] == "releases", p[4] == "download",
+              [p[1],p[2],p[5],p[6]].allSatisfy({ $0.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9._+-]*$"#, options: .regularExpression) != nil }),
+              p[6].hasSuffix(".apk") else { return nil }
+        return URL(string: "https://api.github.com/repos/\(p[1])/\(p[2])/releases/tags/\(p[5])")
+    }
+}
+
+enum AdReview {
+    // Deliberately narrow. A name containing "ad" or "push" is not evidence.
+    static let known: Set<String> = [
+        "com.tcl.ads", "com.tcl.bootad", "com.tcl.bootadservice", "com.miui.systemAdSolution",
+        "com.coocaa.ads", "com.tianci.ad", "com.changhong.ads", "com.konka.ads",
+        "com.hisense.business.ad", "com.hisense.service.ad", "com.hisense.tv.advertisement"
+    ]
+    static func state(_ raw: String) -> Int? {
+        let rows = DesktopParser.lines(raw).filter { $0.hasPrefix("User 0:") }
+        guard rows.count == 1 else { return nil }
+        let fields = rows[0].split(whereSeparator: { $0.isWhitespace }).filter { $0.hasPrefix("enabled=") }
+        guard fields.count == 1 else { return nil }
+        return Int(fields[0].dropFirst("enabled=".count))
+    }
+    static func restoreCommand(_ pkg: String, previous: Int, current: Int?) -> String? {
+        guard known.contains(pkg), current == 3, previous == 0 || previous == 1 else { return nil }
+        return "pm \(previous == 0 ? "default-state" : "enable") --user 0 \(pkg)"
+    }
+}
