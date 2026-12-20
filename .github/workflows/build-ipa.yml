@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   build:
+    needs: simtest
     runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
@@ -70,6 +71,8 @@ jobs:
             --notes "点 Assets 里的 TVTools-unsigned.ipa 下载，或打开 https://xianzhe2008.github.io/tv/ 直接下载。未签名 IPA，用全能签 / SideStore 签名安装，iOS 18 以上。开发者：贤哲"
 
   simtest:
+    permissions:
+      contents: read
     runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
