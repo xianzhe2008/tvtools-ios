@@ -2,7 +2,7 @@ name: TVTools V4.4.4 Source
 on:
   push:
     branches: ['rewrite/tvdesktop-v4']
-    paths: ['.github/workflows/build-v444-source.yml']
+    paths: ['Tools/embed-aerial.sh', '.github/workflows/build-v444-source.yml']
   workflow_dispatch:
 permissions:
   contents: read
