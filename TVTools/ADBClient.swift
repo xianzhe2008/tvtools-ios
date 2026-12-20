@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import CryptoKit
 
 enum ADBError: Error, LocalizedError {
     case notConnected
@@ -130,6 +131,7 @@ final class ADBClient {
     /// 遥控长连接 shell 流：打开一次反复发 input keyevent，不每键新建流。
     private var keyLocalID: UInt32 = 0
     private var keyRemoteID: UInt32 = 0
+    private var installChunk = 4096
     private var lastPort: UInt16 = 5555
 
     private struct Waiter {
@@ -146,6 +148,7 @@ final class ADBClient {
     private static let maxBuffer = 16 * 1_048_576
 
     var isConnected: Bool { locked { connectedFlag } }
+    var connectedHost: String? { locked { connectedFlag ? lastHost : nil } }
     var deviceBanner: String { locked { banner } }
 
     /// App 内日志回调（连接每一步都报，方便用户截图定位卡在哪）。
@@ -170,7 +173,7 @@ final class ADBClient {
         guard let host = locked({ lastHost }) else { throw ADBError.notConnected }
         let port = locked { lastPort }
         log("连接已断开，自动重连 \(host):\(port)…")
-        try await connect(host: host, port: port)
+        try await establish(host: host, port: port)
     }
 
     private func isRetryable(_ error: Error) -> Bool {
@@ -194,6 +197,12 @@ final class ADBClient {
     // MARK: - 连接与认证
 
     func connect(host: String, port: UInt16 = 5555) async throws {
+        await opMutex.acquire()
+        defer { opMutex.release() }
+        try await establish(host: host, port: port)
+    }
+
+    private func establish(host: String, port: UInt16) async throws {
         disconnect(clearTarget: false)
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw ADBError.connectionFailed("端口不合法: \(port)")
@@ -238,12 +247,16 @@ final class ADBClient {
                 switch msg.command {
                 case ADBCommand.cnxn:
                     let text = String(decoding: msg.payload, as: UTF8.self)
-                    locked {
+                    let accepted = locked { () -> Bool in
+                        guard generation == gen, connection === conn else { return false }
                         banner = text
+                        installChunk = DeliveryPolicy.frameLimit(msg.arg1)
                         connectedFlag = true
                         lastHost = trimmed
                         lastPort = port
+                        return true
                     }
+                    guard accepted else { throw ADBError.notConnected }
                     notifyState(true)
                     log("连接成功，电视标识: \(text.isEmpty ? "(空)" : text)")
                     return
@@ -309,7 +322,14 @@ final class ADBClient {
     }
 
     func disconnect(clearTarget: Bool = true) {
-        let (conn, pending): (NWConnection?, Waiter?) = locked {
+        endConnection(clearTarget: clearTarget, error: ADBError.notConnected)
+    }
+
+    // Invalidate exactly one transport. A late send/receive must not kill its successor.
+    private func endConnection(_ expected: NWConnection? = nil, clearTarget: Bool = false, error: Error) {
+        let (conn, pending, wasOnline): (NWConnection?, Waiter?, Bool) = locked {
+            if let expected, connection !== expected { return (nil, nil, false) }
+            let online = connectedFlag
             generation += 1
             let c = connection
             connection = nil
@@ -320,11 +340,11 @@ final class ADBClient {
             buffer = Data()
             let w = waiter
             waiter = nil
-            return (c, w)
+            return (c, w, online)
         }
         conn?.cancel()
-        pending?.continuation.resume(throwing: ADBError.notConnected)
-        if clearTarget { notifyState(false) }
+        if wasOnline { notifyState(false) }
+        pending?.continuation.resume(throwing: error)
     }
 
     private func allocateLocalID() -> UInt32 {
@@ -343,6 +363,14 @@ final class ADBClient {
         defer { opMutex.release() }
         return try await shellWithReconnect(command)
     }
+    /// A lost reply must never replay a foreground action or installation.
+    func shellOnce(_ command: String, timeout: TimeInterval = 30) async throws -> String {
+        await opMutex.acquire()
+        defer { opMutex.release() }
+        try await ensureConnected()
+        return try await shellRaw(command, timeout: timeout)
+    }
+
     private func shellWithReconnect(_ command: String) async throws -> String {
         do {
             try await ensureConnected()
@@ -355,7 +383,7 @@ final class ADBClient {
         }
     }
 
-    private func shellRaw(_ command: String) async throws -> String {
+    private func shellRaw(_ command: String, timeout: TimeInterval = 30) async throws -> String {
         guard isConnected else { throw ADBError.notConnected }
         let localID = allocateLocalID()
         var payload = Data("shell:\(command)".utf8)
@@ -365,7 +393,7 @@ final class ADBClient {
         var remoteID: UInt32 = 0
         var output = Data()
         while true {
-            let msg = try await readMessage(timeout: 30, step: "shell 等输出: \(command.prefix(40))")
+            let msg = try await readMessage(timeout: timeout, step: "shell 等输出: \(command.prefix(40))")
             // 只认本流的消息：上一条流的残留输出会让字段串位
             // （实机存储栏显示成构建指纹就是这么来的）
             if msg.arg1 != localID {
@@ -421,7 +449,7 @@ final class ADBClient {
 
     private func pushFileOnce(localURL: URL, remotePath: String, progress: @escaping (Int64, Int64) -> Void) async throws {
         guard isConnected else { throw ADBError.notConnected }
-        let data = try Data(contentsOf: localURL)
+        let data = try Data(contentsOf: localURL, options: .mappedIfSafe)
         guard data.count <= 512 * 1_048_576 else {
             throw ADBError.syncFailed("文件过大（\(data.count / 1_048_576)MB），暂不支持推送")
         }
@@ -480,7 +508,7 @@ final class ADBClient {
             service: "exec:cat > \(shellQuoted(remotePath))", step: "exec 推送等电视接受")
         log("exec 通道已打开，流式写入中…")
         var output = Data()
-        let chunkSize = 16 * 1024
+        let chunkSize = locked { installChunk }
         var offset = 0
         while offset < data.count {
             let end = min(offset + chunkSize, data.count)
@@ -537,7 +565,10 @@ final class ADBClient {
         }
         let text = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.isEmpty { log("exec 推送电视输出: \(text)") }
-        try await verifyRemoteSize(remotePath: remotePath, expected: data.count, channel: "exec")
+        // A known short exec write can still fall back to base64.
+        if let size = Self.byteCount(try await shellRaw("wc -c < \(shellQuoted(remotePath))")), size != data.count {
+            throw ADBError.syncFailed("exec 写入长度不一致")
+        }
     }
 
     /// 兜底二：base64 分片经 shell 追加写入，再在电视上解码。最慢但最稳。
@@ -546,7 +577,9 @@ final class ADBClient {
         log("base64 通道：分片经 shell 写入（文件较大时会慢一些）…")
         _ = try await shellRaw("rm -f \(shellQuoted(b64Path)) \(shellQuoted(remotePath))")
         let encoded = data.base64EncodedString()
-        let chunkChars = 12_000
+        let overhead = "shell:printf %s '' >> \(shellQuoted(b64Path))".utf8.count + 1
+        let chunkChars = ((locked { installChunk } - overhead) / 4) * 4
+        guard chunkChars > 0 else { throw ADBError.syncFailed("电视协商的传输长度不足") }
         var index = encoded.startIndex
         var sent = 0
         while index < encoded.endIndex {
@@ -566,16 +599,98 @@ final class ADBClient {
             throw ADBError.syncFailed("电视上 base64 解码失败: \(out.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
         progress(Int64(data.count), Int64(data.count))
-        try await verifyRemoteSize(remotePath: remotePath, expected: data.count, channel: "base64")
     }
 
-    /// 推送后校验电视上文件大小与本地一致，不一致明确报错卡在哪。
-    private func verifyRemoteSize(remotePath: String, expected: Int, channel: String) async throws {
-        let out = try await shellRaw("wc -c < \(shellQuoted(remotePath))")
-        let size = Int(out.trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
-        log("\(channel) 通道校验：电视文件 \(size) 字节，本地 \(expected) 字节")
-        guard size == expected else {
-            throw ADBError.syncFailed("\(channel) 推送后大小不一致（电视\(size)/本地\(expected)字节），文件可能不完整")
+    enum FileCheck: Equatable {
+        case verified
+        case differentLength(Int64)
+        case differentContent
+        case unavailable
+    }
+
+    // Android sync STAT v1 has a fixed 16-byte little-endian reply, even
+    // when a device also advertises stat_v2. WRTE boundaries are arbitrary.
+    private func syncSize(_ path: String) async throws -> Int64? {
+        let (localID, remoteID) = try await openStream(service: "sync:", step: "读取电视文件信息")
+        var request = Data("STAT".utf8)
+        var count = UInt32(path.utf8.count).littleEndian
+        withUnsafeBytes(of: &count) { request.append(contentsOf: $0) }
+        request.append(contentsOf: path.utf8)
+        try await sendMessage(command: ADBCommand.wrte, arg0: localID, arg1: remoteID, payload: request)
+        var reply = Data()
+        while reply.count < 16 {
+            let msg = try await readMessage(timeout: 8, step: "等待电视 STAT")
+            if msg.command == ADBCommand.wrte {
+                try await sendMessage(command: ADBCommand.okay, arg0: msg.arg1, arg1: msg.arg0, payload: Data())
+            }
+            guard msg.arg1 == localID else { continue }
+            if msg.command == ADBCommand.okay { continue }
+            guard msg.command == ADBCommand.wrte, !msg.payload.isEmpty else { break }
+            reply.append(msg.payload)
+            if reply.count >= 4 && !reply.starts(with: "STAT".utf8) { break }
+        }
+        try? await sendMessage(command: ADBCommand.clse, arg0: localID, arg1: remoteID, payload: Data())
+        guard reply.count == 16, reply.starts(with: "STAT".utf8) else { return nil }
+        func word(_ offset: Int) -> UInt32 {
+            reply.dropFirst(offset).prefix(4).reversed().reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        }
+        guard word(4) & 0xf000 == 0x8000 else { return nil }
+        return Int64(word(8))
+    }
+
+    static func byteCount(_ text: String) -> Int64? {
+        let plain = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !plain.isEmpty, plain.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return Int64(plain)
+    }
+
+    // Only read-only operations may be retried here. Neither a successful
+    // SEND nor an empty shell response is proof that an APK is ready.
+    func checkAPK(_ path: String, expected: Int64, digest: String?) async -> FileCheck {
+        await opMutex.acquire()
+        defer { opMutex.release() }
+        guard expected > 0, expected <= 512 * 1_048_576 else { return .unavailable }
+        let quoted = shellQuoted(path)
+        for attempt in 0...1 {
+            if Task.isCancelled { return .unavailable }
+            if attempt == 1 { try? await Task.sleep(nanoseconds: 350_000_000) }
+            var actual: Int64?
+            do {
+                try await ensureConnected()
+                actual = try await syncSize(path)
+                log("STAT \(path) · \(actual.map { String($0) } ?? "无有效长度") / \(expected)")
+            } catch { log("STAT 读取失败 \(error.localizedDescription.prefix(120))") }
+            if actual == nil {
+                for cmd in ["stat -c %s \(quoted)", "wc -c < \(quoted)"] {
+                    do {
+                        let out = try await shellWithReconnect(cmd)
+                        actual = Self.byteCount(out)
+                        log("\(cmd.prefix(4)) 核对 \(String(reflecting: String(out.prefix(96))))")
+                        if actual != nil { break }
+                    } catch { log("长度查询失败 \(error.localizedDescription.prefix(120))") }
+                }
+            }
+            if let actual {
+                if actual == expected { return .verified }
+                if attempt == 1 { return .differentLength(actual) }
+            }
+        }
+        guard !Task.isCancelled, expected <= 32 * 1_048_576, let digest, digest.count == 64 else {
+            return .unavailable
+        }
+        log("电视未返回可用长度，回读 APK 核对 SHA-256")
+        do {
+            let bytes = try await pullFileWithReconnect(remotePath: path)
+            // exec:cat may return an error message or a partial stream.
+            guard bytes.count == expected else {
+                log("只回读到 \(bytes.count)/\(expected) 字节，未能验证")
+                return .unavailable
+            }
+            let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            return digest == hash ? .verified : .differentContent
+        } catch {
+            log("回读失败 \(error.localizedDescription.prefix(120))")
+            return .unavailable
         }
     }
 
@@ -594,27 +709,30 @@ final class ADBClient {
             packet.append(body)
             return packet
         }
-        // 待发 sync 包序列：SEND + DATA... + DONE，逐个生成逐个发
-        var packets: [Data] = [syncPacket("SEND", Data("\(remotePath),33206".utf8))]
+        // The 64 KiB SYNC payload is a byte stream. ADB WRTE has a separate,
+        // negotiated length limit, including the eight bytes of SYNC framing.
+        let frameSize = locked { installChunk }
         let chunkSize = 64 * 1024
-        var offset = 0
-        while offset < data.count {
-            let end = min(offset + chunkSize, data.count)
-            packets.append(syncPacket("DATA", data.subdata(in: offset..<end)))
-            offset = end
-        }
-        var donePacket = Data("DONE".utf8)
-        var mtime = UInt32(Date().timeIntervalSince1970).littleEndian
-        withUnsafeBytes(of: &mtime) { donePacket.append(contentsOf: $0) }
-        packets.append(donePacket)
-
+        let chunks = (data.count + chunkSize - 1) / chunkSize
         var fileBytesSent: Int64 = 0
-        for packet in packets {
+        for index in 0...(chunks + 1) {
+            let packet: Data
+            if index == 0 {
+                packet = syncPacket("SEND", Data("\(remotePath),33188".utf8))
+            } else if index <= chunks {
+                let start = (index - 1) * chunkSize
+                packet = syncPacket("DATA", data.subdata(in: start..<min(start + chunkSize, data.count)))
+            } else {
+                var done = Data("DONE".utf8)
+                var mtime = UInt32(Date().timeIntervalSince1970).littleEndian
+                withUnsafeBytes(of: &mtime) { done.append(contentsOf: $0) }
+                packet = done
+            }
             let isDataPacket = packet.count >= 8 && String(decoding: packet.prefix(4), as: UTF8.self) == "DATA"
             var sent = 0
             while sent < packet.count {
                 let start = sent
-                let end = min(sent + 16 * 1024, packet.count)
+                let end = min(sent + frameSize, packet.count)
                 try await sendMessage(command: ADBCommand.wrte, arg0: localID, arg1: remoteID,
                                       payload: packet.subdata(in: start..<end))
                 sent = end
@@ -745,34 +863,31 @@ final class ADBClient {
     // MARK: - 遥控长连接按键
 
     /// 批量发遥控按键：复用一条交互 shell 流，写一行 input keyevent 多键码。
-    /// 长连接失败自动降级为一次性 shell 命令，断线自动重连重试。
+    /// Only use a fallback before any key was sent. Lost ACKs must not replay a power toggle.
     func sendKeys(_ codes: [Int]) async throws {
         guard !codes.isEmpty else { return }
         await opMutex.acquire()
         defer { opMutex.release() }
         try await ensureConnected()
-        do {
-            try await sendKeysViaStream(codes)
-        } catch {
-            log("遥控长连接失效（\(error.localizedDescription)），降级一次性命令")
-            locked { keyLocalID = 0; keyRemoteID = 0 }
-            let cmd = "input keyevent " + codes.map(String.init).joined(separator: " ")
+        if locked({ keyLocalID }) == 0 {
             do {
-                _ = try await shellRaw(cmd)
+                let stream = try await openStream(service: "shell:", step: "遥控长连接等电视接受")
+                locked { keyLocalID = stream.localID; keyRemoteID = stream.remoteID }
             } catch {
-                guard isRetryable(error), locked({ lastHost }) != nil else { throw error }
-                try await ensureConnected()
+                let cmd = "input keyevent " + codes.map(String.init).joined(separator: " ")
                 _ = try await shellRaw(cmd)
+                return
             }
+        }
+        do { try await sendKeysViaStream(codes) }
+        catch {
+            locked { keyLocalID = 0; keyRemoteID = 0 }
+            log("按键结果未知，未重复发送")
+            throw error
         }
     }
 
     private func sendKeysViaStream(_ codes: [Int]) async throws {
-        if locked({ keyLocalID }) == 0 {
-            let (localID, remoteID) = try await openStream(service: "shell:", step: "遥控长连接等电视接受")
-            locked { keyLocalID = localID; keyRemoteID = remoteID }
-            log("遥控长连接已建立，后续按键复用")
-        }
         let (localID, remoteID) = locked { (keyLocalID, keyRemoteID) }
         let line = "input keyevent " + codes.map(String.init).joined(separator: " ") + "\n"
         try await sendMessage(command: ADBCommand.wrte, arg0: localID, arg1: remoteID,
@@ -802,105 +917,64 @@ final class ADBClient {
 
     // MARK: - 流式安装（不落文件）
 
-    /// 流式安装（不落文件）：APK 字节直接喂给安装器，绕开目录权限与
-    /// sdcardfs 的 avc denied（TCL 实测落盘装被 SELinux 拒读）。
-    /// 关键：必须用 shell: 前缀。exec: 通道客户端发 CLSE 表示 EOF 时
-    /// adbd 直接杀进程，安装器来不及回话（实机两路均无输出）；
-    /// shell: 通道 CLSE 只关 stdin，stdout 还能把 Success 送回来。
-    /// 原安卓工具同款：shell:pm install-write -S <size> <session> -。
-    /// 顺序：shell pm -S -> shell cmd package -S -> 会话式 create/write/commit。
+    // One PackageInstaller transaction. Never retry a commit after losing the reply.
+    func sessionInstall(localURL: URL, progress: @escaping (Int64, Int64) -> Void,
+                        willCommit: @MainActor () throws -> Void) async throws -> String {
+        await opMutex.acquire()
+        defer { opMutex.release() }
+        try await ensureConnected()
+        let bytes = try Data(contentsOf: localURL, options: .mappedIfSafe)
+        guard !bytes.isEmpty, bytes.count <= 512 * 1_048_576 else { throw DeliveryError("APK 大小异常") }
+        try Task.checkCancellation()
+        let start = try await shellRaw("pm install-create -r -S \(bytes.count)")
+        log("创建安装会话 \(start.prefix(140))")
+        guard let id = DeliveryPolicy.sessionID(start) else {
+            return "Failure [无法创建安装会话] " + String(start.prefix(240))
+        }
+        var submitted = false
+        do {
+            let reporter = TransferProgressReporter(progress)
+            let reply = try await streamWriteCollect(
+                service: "exec:pm install-write -S \(bytes.count) \(id) base.apk -",
+                data: bytes, progress: { reporter.report($0, $1) })
+            log("写入安装会话 \(reply.prefix(180))")
+            guard DeliveryPolicy.writeSucceeded(reply, expected: bytes.count) else {
+                _ = try? await shellRaw("pm install-abandon \(id)")
+                return "Failure [系统未确认写入] " + String(reply.prefix(240))
+            }
+            try Task.checkCancellation()
+            try await willCommit()
+            log("会话已写入 \(bytes.count) 字节，提交一次，等待系统确认")
+            submitted = true
+            let result = try await shellRaw("pm install-commit \(id)", timeout: 120)
+            if !DeliveryPolicy.succeeded(result) && result.contains("Failure") {
+                _ = try? await shellRaw("pm install-abandon \(id)")
+            }
+            return result
+        } catch {
+            if !submitted { _ = try? await shellRaw("pm install-abandon \(id)") }
+            throw error
+        }
+    }
+
+    /// Only one install request. An ambiguous response is never replayed.
     func streamInstall(localURL: URL, progress: @escaping (Int64, Int64) -> Void) async throws -> String {
         let reporter = TransferProgressReporter(progress)
         await opMutex.acquire()
         defer { opMutex.release() }
         try await ensureConnected()
-        let data = try Data(contentsOf: localURL)
-        var lastOutput = ""
+        let data = try Data(contentsOf: localURL, options: .mappedIfSafe)
         reporter.report(0, Int64(data.count))
-        for installer in ["pm install -r -t -S \(data.count)",
-                          "cmd package install -r -t -S \(data.count)"] {
-            log("流式安装试: shell:\(installer)（不落文件）")
-            reporter.report(0, Int64(data.count))
-            do {
-                let out = try await streamWriteCollect(service: "shell:\(installer)",
-                                                       data: data, progress: { reporter.report($0, $1) })
-                lastOutput = out
-                log("流式安装输出: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
-                if out.contains("Success") { return out }
-                if isTCLInstallPolicyDenial(out) {
-                    log("电视明确拒绝静默安装；停止尝试其他 PM 安装命令，不修改安全策略")
-                    return out
-                }
-            } catch {
-                lastOutput = error.localizedDescription
-                log("流式安装 \(installer) 失败: \(error.localizedDescription)")
-                if isTCLInstallPolicyDenial(error.localizedDescription) {
-                    log("错误包含电视安装策略拒绝信息；停止 PM 备用路线")
-                    return lastOutput
-                }
-                if !isConnected { try await ensureConnected() }
-            }
-        }
-        // 会话式安装：install-create -> install-write -（stdin 喂字节）-> install-commit
-        log("流式安装改走会话式: install-create/write/commit")
-        reporter.report(0, Int64(data.count))
-        do {
-            let out = try await sessionInstall(data: data, progress: { reporter.report($0, $1) })
-            lastOutput = out
-            log("会话式安装输出: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))")
-            if out.contains("Success") { return out }
-            if isTCLInstallPolicyDenial(out) {
-                log("会话式安装被电视策略拒绝；不再继续 PM 安装尝试")
-                return out
-            }
-        } catch {
-            lastOutput = error.localizedDescription
-            log("会话式安装失败: \(error.localizedDescription)")
-            if isTCLInstallPolicyDenial(error.localizedDescription) {
-                log("错误包含电视安装策略拒绝信息；不再继续 PM 安装尝试")
-                return lastOutput
-            }
-            if !isConnected { try? await ensureConnected() }
-        }
-        return lastOutput
+        log("已请求系统包管理器流式安装，\(data.count) 字节")
+        return try await streamWriteCollect(service: "exec:cmd package install -r -S \(data.count)",
+                                            data: data, progress: { reporter.report($0, $1) })
     }
 
-    private func isTCLInstallPolicyDenial(_ text: String) -> Bool {
-        let value = text.lowercased()
-        return value.contains("get install_switch_flag: 0")
-            || value.contains("install apk has be disabled from pm by system default")
-    }
-
-    private func sessionInstall(data: Data, progress: @escaping (Int64, Int64) -> Void) async throws -> String {
-        let createOut = try await shellRaw("pm install-create -r -t -S \(data.count)")
-        log("install-create 回复: \(createOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
-        // 回复形如 Success: created install session [123456]
-        guard let open = createOut.lastIndex(of: "["),
-              let close = createOut.lastIndex(of: "]"), open < close,
-              let session = Int(createOut[createOut.index(after: open)..<close]) else {
-            throw ADBError.syncFailed("install-create 没拿到会话号: \(createOut.prefix(100))")
-        }
-        do {
-            let writeOut = try await streamWriteCollect(
-                service: "shell:pm install-write -S \(data.count) \(session) base -",
-                data: data, progress: progress)
-            log("install-write 回复: \(writeOut.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
-            guard writeOut.contains("Success") else {
-                throw ADBError.syncFailed("install-write 未成功: \(writeOut.prefix(100))")
-            }
-        } catch {
-            _ = try? await shellRaw("pm install-abandon \(session)")
-            throw error
-        }
-        return try await shellRaw("pm install-commit \(session)")
-    }
-
-    /// 打开 exec 流，把 data 分片喂进去（等 OKAY 流控），关流 EOF 后收集输出到 CLSE。
     private func streamWriteCollect(service: String, data: Data,
                                     progress: @escaping (Int64, Int64) -> Void) async throws -> String {
         let (localID, remoteID) = try await openStream(service: service, step: "流式安装等电视接受")
         var output = Data()
-        let chunkSize = 16 * 1024
+        let chunkSize = locked { installChunk }
         var offset = 0
         var earlyClose = false
         while offset < data.count && !earlyClose {
@@ -956,7 +1030,12 @@ final class ADBClient {
                 }
             }
         }
-        return String(decoding: output, as: UTF8.self)
+        try? await sendMessage(command: ADBCommand.clse, arg0: localID, arg1: remoteID, payload: Data())
+        let result = String(decoding: output, as: UTF8.self)
+        if offset != data.count && !DeliveryPolicy.denied(result) {
+            throw DeliveryError("电视提前结束安装，已发送 \(offset)/\(data.count) 字节。\(result.prefix(160))")
+        }
+        return result
     }
 
     private func pullFileRaw(remotePath: String) async throws -> Data {
@@ -1089,7 +1168,9 @@ final class ADBClient {
             conn.send(content: packet, completion: .contentProcessed { error in
                 guard once.claim() else { return }
                 if let error {
-                    cont.resume(throwing: ADBError.connectionFailed(error.localizedDescription))
+                    let failure = ADBError.connectionFailed(error.localizedDescription)
+                    self.endConnection(conn, error: failure)
+                    cont.resume(throwing: failure)
                 } else {
                     cont.resume()
                 }
@@ -1097,7 +1178,9 @@ final class ADBClient {
             queue.asyncAfter(deadline: .now() + 15) { [weak self] in
                 if once.claim() {
                     self?.log("发送 \(ADBCommand.name(command)) 15秒无确认，判定连接已死")
-                    cont.resume(throwing: ADBError.timeout("发送 \(ADBCommand.name(command))"))
+                    let failure = ADBError.timeout("发送 \(ADBCommand.name(command))")
+                    self?.endConnection(conn, error: failure)
+                    cont.resume(throwing: failure)
                 }
             }
         }
@@ -1156,6 +1239,7 @@ final class ADBClient {
             let id = UUID()
             enum Outcome {
                 case ready(Data)
+                case offline
                 case busy
                 case waiting
             }
@@ -1165,6 +1249,7 @@ final class ADBClient {
                     buffer = Data(buffer.dropFirst(count))
                     return .ready(data)
                 }
+                guard connection != nil else { return .offline }
                 if waiter != nil { return .busy }
                 waiter = Waiter(id: id, count: count, step: step, continuation: cont)
                 return .waiting
@@ -1172,6 +1257,8 @@ final class ADBClient {
             switch outcome {
             case .ready(let data):
                 cont.resume(returning: data)
+            case .offline:
+                cont.resume(throwing: ADBError.notConnected)
             case .busy:
                 cont.resume(throwing: ADBError.protocolError("并发读取冲突（上一条操作还没结束）"))
             case .waiting:
@@ -1209,13 +1296,13 @@ final class ADBClient {
                     CrashLog.write("ADB: 收到电视第一包数据 \(data.count)字节，前24字节: \(hex)")
                 }
                 let overflow: Bool = self.locked {
+                    guard self.generation == gen, self.connection === conn else { return false }
                     self.buffer.append(data)
                     return self.buffer.count > Self.maxBuffer
                 }
                 if overflow {
                     self.log("接收缓冲区异常膨胀，已断开保护")
-                    self.failWaiter(ADBError.protocolError("电视发送数据异常过多，已断开"))
-                    self.disconnect()
+                    self.endConnection(conn, error: ADBError.protocolError("电视发送数据异常过多，已断开"))
                     return
                 }
                 self.drainWaiter()
@@ -1223,9 +1310,7 @@ final class ADBClient {
             if isComplete || error != nil {
                 let reason = error?.localizedDescription ?? "电视关闭了连接"
                 self.log("连接结束: \(reason)（下次点功能会自动重连）")
-                self.locked { self.connectedFlag = false }
-                self.notifyState(false)
-                self.failWaiter(ADBError.connectionFailed(reason))
+                self.endConnection(conn, error: ADBError.connectionFailed(reason))
                 return
             }
             self.startReceiveLoop(conn: conn, generation: gen)
@@ -1245,12 +1330,4 @@ final class ADBClient {
         }
     }
 
-    private func failWaiter(_ error: Error) {
-        let pending: Waiter? = locked {
-            let w = waiter
-            waiter = nil
-            return w
-        }
-        pending?.continuation.resume(throwing: error)
-    }
 }
