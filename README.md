@@ -1,4 +1,4 @@
-# TV 桌面工具 iOS 4.4.3 · 贤哲
+# TV 桌面工具 iOS 4.4.4 · 贤哲
 
 以 xianzhe2008/tvtools-ios 的既有 SwiftUI / ADB 工程为基础重构。原有应用标识、图标、赞赏图和底层 ADB 协议（RSA 授权、Shell、Sync、流式安装、截图、按键队列）保留。iOS 18+，使用 Xcode 26 SDK 构建，iOS 26 使用原生标签栏，旧版使用已有兼容标签栏。
 

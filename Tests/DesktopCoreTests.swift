@@ -9,6 +9,9 @@ struct DesktopCoreTests {
 
     static func main() async {
         let factory = HomeComponent("com.vendor.launcher/.Main")!
+        let guardBuild = APKSource.guardItem("3200000 " + String(repeating: "a", count: 64))
+        require(guardBuild?.package == "app.orchard.tv" && guardBuild?.supports(28) == true && guardBuild?.supports(19) == false, "guard edition supported on SDK 28")
+        require(APKSource.guardItem("1000000 bad") == nil, "guard digest required")
         let pinned = StoreItem.aerial(28)
         let lite = StoreItem.aerial(19)
         require(APKSource.resource(pinned.package, hash: pinned.hash, bytes: pinned.bytes) == "aerial-standard", "SDK 28 bundled Aerial")

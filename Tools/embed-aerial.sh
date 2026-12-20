@@ -17,3 +17,17 @@ fetch() {
 fetch aerial-standard 3273085 91e8ed8e9c68d0351b6f4fcad0a0f16b8471cc9896923138b5172858d40d8ad9
 fetch aerial-lite 1020401 5c3b13dd679d2376117d673e189bc84cb6efae05f0ff00214707299a2ae59ac7
 cp TVTools/AerialNotices.txt "$app/AerialNotices.txt"
+curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --max-time 60 \
+  https://api.github.com/repos/pengchujin/aerial-tv/releases/tags/v2.33 -o "$tmp/meta.json"
+python3 - "$tmp/meta.json" >"$tmp/guard-info" <<'PY'
+import json,sys,re
+m=json.load(open(sys.argv[1]))
+assert m['tag_name']=='v2.33'
+a,=[x for x in m['assets'] if x['name']=='aerial-guard.apk']
+h=a['digest']
+assert re.fullmatch('sha256:[0-9a-f]{64}',h) and 100000<a['size']<30000000
+print(a['size'],h[7:])
+PY
+read -r size sha <"$tmp/guard-info"
+fetch aerial-guard "$size" "$sha"
+cp "$tmp/guard-info" "$app/guard-info.txt"

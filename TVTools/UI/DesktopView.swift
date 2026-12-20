@@ -92,6 +92,14 @@ extension ContentView {
                     vm.fetch(item, mode: .deploy)
                 }
             }
+            if vm.isConnected, vm.sdkInt >= 21, !vm.aerialPresent, let guardItem = APKSource.guardEdition {
+                Button { selectedItem = guardItem } label: {
+                    Label("选择 Aerial 守护版 · 离线", systemImage: "shield")
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                }.buttonStyle(.bordered).disabled(vm.isBusy || vm.sendingSettings)
+                Text("守护版和标准版使用相同包名，不能并存。守护版没有标准主页入口。安装后点「打开 Aerial 试用」，不会自动开启辅助功能或停用原桌面。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Text("核对 APK 后交给电视安装器。支持的 TCL 机型直接写入安装会话，成功时可能没有弹窗。若电视要求确认，请看电视屏幕。")
                 .font(.footnote).lineSpacing(4)
             Text("保留原厂桌面。部分电视限制更换主页，固件开机广告可能仍会出现。")

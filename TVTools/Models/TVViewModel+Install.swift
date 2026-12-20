@@ -484,7 +484,7 @@ extension TVViewModel {
             }
             if out.lowercased().contains("disable install launcher app not signature by tcl") {
                 receipt = "电视固件要求桌面具有 TCL 签名"
-                installError = "电视明确拒绝了这个桌面。已保留原厂桌面，请勿停用。"
+                installError = "电视拒绝了标准主页应用。可手动选择下方守护版试用，它不提供 HOME 入口。请保留原厂桌面。"
                 installSubmitted = false
                 savedPath = ""
                 return
@@ -695,6 +695,9 @@ extension TVViewModel {
                 if setHome && mode != .save && !export {
                     let all = (try? await client.shell("pm list packages")).flatMap(DesktopParser.packages)
                     guard let all else { throw DeliveryError("无法确定是否已安装该桌面；先刷新应用清单") }
+                    if all.contains(app.package), app.version == "v2.33-guard" {
+                        throw DeliveryError("已检测到同包名 Aerial，请先在应用页核对版本和启用状态，未覆盖安装。")
+                    }
                     if all.contains(app.package) { try await requireFallback(for: app.package) }
                 }
                 let hash = try await prepareAPK(app, url: url, tempURL: tempURL, hash: expectedSHA256, bytes: expectedBytes)

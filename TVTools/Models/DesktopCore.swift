@@ -294,7 +294,23 @@ struct StoreItem: Identifiable {
 }
 
 enum APKSource {
+    static func guardItem(_ metadata: String) -> StoreItem? {
+        let parts = metadata.split(whereSeparator: { $0.isWhitespace })
+        guard parts.count == 2, let n = Int(parts[0]), (100001..<30000000).contains(n),
+              parts[1].count == 64, parts[1].allSatisfy({ $0.isHexDigit }) else { return nil }
+        return StoreItem(name: "Aerial 守护版", package: "app.orchard.tv", version: "v2.33-guard",
+                         info: "独立打开试用，不提供标准 HOME 入口。", sdk: 21, symbol: "shield", desktop: true,
+                         url: "https://github.com/pengchujin/aerial-tv/releases/download/v2.33/aerial-guard.apk",
+                         bytes: n, hash: String(parts[1]))
+    }
+    static let guardEdition: StoreItem? = {
+        guard let file = Bundle.main.url(forResource: "guard-info", withExtension: "txt"),
+              let info = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+        return guardItem(info)
+    }()
+
     static func resource(_ package: String, hash: String?, bytes: Int?) -> String? {
+        if let g = guardEdition, package == g.package, hash == g.hash, bytes == g.bytes { return "aerial-guard" }
         guard let item = StoreItem.items.first(where: { $0.package == package }),
               item.hash == hash, item.bytes == bytes else { return nil }
         switch package {
