@@ -1,0 +1,59 @@
+name: TVTools V4.4.4 Source
+on:
+  push:
+    branches: ['rewrite/tvdesktop-v4']
+    paths: ['.github/workflows/build-v444-source.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tvtools-v4-build
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/rewrite/tvdesktop-v4'
+    runs-on: macos-26-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: |
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-dist
+          sudo cp /tmp/xcodegen-dist/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          xcodegen generate
+      - name: Test desktop core
+        run: bash Tools/test-desktop-core.sh
+      - name: Test fake ADB fixtures
+        run: python3 -m unittest discover -s Tests -p 'test_*.py' -v
+      - name: Exercise small frames, TCP resets and single install submission
+        run: bash Tools/test-transport.sh
+      - name: Build iOS release binary
+        run: |
+          set -o pipefail
+          xcodebuild -project TVTools.xcodeproj -scheme TVTools -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build SWIFT_COMPILATION_MODE=incremental SWIFT_OPTIMIZATION_LEVEL=-Osize CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: Package and verify unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find build/Build/Products -name TVTools.app -type d | head -n 1)"
+          test -n "$APP_PATH"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")"
+          test "$VERSION" = '4.4.4'
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          bash Tools/embed-aerial.sh Payload/TVTools.app
+          plutil -convert xml1 Payload/TVTools.app/Info.plist
+          zip -X -0 -q TVTools-v4.4.4-unsigned.ipa Payload/ Payload/TVTools.app/ Payload/TVTools.app/Info.plist
+          zip -X -q -r TVTools-v4.4.4-unsigned.ipa Payload/TVTools.app -x '*/Info.plist'
+          unzip -Z1 TVTools-v4.4.4-unsigned.ipa | grep -Fx 'Payload/TVTools.app/Info.plist'
+          unzip -Z1 TVTools-v4.4.4-unsigned.ipa | grep -Fx 'Payload/TVTools.app/TVTools'
+          unzip -t TVTools-v4.4.4-unsigned.ipa
+          shasum -a 256 TVTools-v4.4.4-unsigned.ipa
+      - name: Upload verified IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TVTools-v4.4.4-unsigned
+          path: TVTools-v4.4.4-unsigned.ipa
+          if-no-files-found: error
+
+
