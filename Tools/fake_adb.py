@@ -20,6 +20,31 @@ def recv_exact(conn, n):
         buf += chunk
     return buf
 
+def shell_response(payload):
+    """Deterministic synthetic Android TV, not a claim of real-device coverage."""
+    command = payload.rstrip(b"\x00").decode("utf-8", errors="replace")
+    if command == "shell:getprop":
+        return (b"[ro.product.brand]: [TCL]\n[ro.product.model]: [FakeTV]\n"
+                b"[ro.build.version.release]: [9]\n[ro.build.version.sdk]: [28]\n")
+    if "query-activities" in command and "category.HOME" in command:
+        return (b"2 activities found:\nActivity #0:\n  com.vendor.launcher/.Main\n"
+                b"Activity #1:\n  com.gathin.tvhome/.MainActivity\n")
+    if "resolve-activity" in command and "category.HOME" in command:
+        return b"priority=0 preferredOrder=0\ncom.vendor.launcher/.Main\n"
+    if "pm list packages -s" in command:
+        return b"package:com.vendor.launcher\n"
+    if "pm list packages -d" in command:
+        return b"package:com.example.disabled\n"
+    if "pm list packages" in command:
+        return b"package:com.vendor.launcher\npackage:com.gathin.tvhome\n"
+    if "df -h /data" in command:
+        return b"/dev/block/data 4G 1G 3G 25% /data\n"
+    if "dumpsys activity activities" in command:
+        return b"mResumedActivity: ActivityRecord{abc u0 com.vendor.launcher/.Main t5}\n"
+    if "input keyevent" in command:
+        return b""
+    return b"TCL\n"
+
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 5555
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -46,7 +71,7 @@ def main():
         elif cmd == OPEN:
             local = arg0
             send(conn, OKAY, 7, local)
-            send(conn, WRTE, 7, local, b"TCL\n")
+            send(conn, WRTE, 7, local, shell_response(payload))
             send(conn, CLSE, 7, local)
         elif cmd in (OKAY, CLSE):
             pass
