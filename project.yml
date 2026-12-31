@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "5.1.0"
-    CURRENT_PROJECT_VERSION: "37"
+    MARKETING_VERSION: "5.1.1"
+    CURRENT_PROJECT_VERSION: "38"
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
 targets:
@@ -47,3 +47,4 @@ schemes:
       config: Debug
     archive:
       config: Release
+
