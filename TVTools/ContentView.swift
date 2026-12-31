@@ -84,8 +84,18 @@ struct ContentView: View {
         .onChange(of: scenePhase) { old, phase in
             if old == .inactive && phase == .active { vm.resumeConnection() }
         }
-        .fileImporter(isPresented: $showingFilePicker, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
-            if case .success(let urls) = result, let url = urls.first { vm.installAPK(url: url) }
+        // Files providers can report an APK as an unknown/dynamic type or ZIP.
+        // Let users select it first; the install path validates the actual bytes.
+        .fileImporter(isPresented: $showingFilePicker,
+                      allowedContentTypes: [.item, .data, UTType(filenameExtension: "apk") ??
+                                            UTType(importedAs: "org.android.package-archive", conformingTo: .data)],
+                      allowsMultipleSelection: false) { result in
+            switch result {
+            case .success(let urls):
+                if let url = urls.first { vm.installAPK(url: url) }
+            case .failure(let error):
+                vm.fileImportFailed(error)
+            }
         }
         .alert("确认操作？", isPresented: Binding(get: { pendingAction != nil }, set: { if !$0 { pendingAction = nil } })) {
             Button("取消", role: .cancel) { pendingAction = nil }
@@ -338,6 +348,8 @@ struct ContentView: View {
                               Double(vm.progressSentBytes) / 1_048_576,
                               Double(vm.progressTotalBytes) / 1_048_576)
             }
+            if vm.installPhase.contains("本地 APK") { return "正在读取 iPhone 文件，校验通过后才会开始传输。" }
+            if !vm.installError.isEmpty && !vm.isBusy { return "本次操作已停止，请按提示处理后手动重试。" }
             if vm.installPhase.contains("检测") { return "只读取电视安装策略，不会修改电视设置" }
             if vm.installPhase.contains("等待电视") { return "可能需要在电视上用遥控器确认；完成后会自动检测结果" }
             if vm.installPhase.contains("安装器") || vm.installPhase.contains("等待你在电视") { return "正在请求电视显示系统安装器，安装权限仍由电视决定" }
@@ -347,9 +359,11 @@ struct ContentView: View {
         }()
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                Image(systemName: transferring ? "arrow.up.doc" : (vm.progress >= 1 ? "checkmark.circle.fill" : "hourglass"))
+                Image(systemName: !vm.installError.isEmpty && !vm.isBusy ? "exclamationmark.circle" :
+                      (transferring ? "arrow.up.doc" : (vm.progress >= 1 ? "checkmark.circle.fill" : "hourglass")))
                     .foregroundStyle(transferring ? Color.cyan : (vm.progress >= 1 ? Color.green : Color.orange))
-                Text(vm.installPhase).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                Text(vm.installPhase.isEmpty ? (!vm.installError.isEmpty ? "操作未完成" : "安装任务") : vm.installPhase)
+                    .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
                 Spacer()
                 if showTransferProgress {
                     Text("传输 \(pct)%").font(.system(size: 14, weight: .bold, design: .rounded)).foregroundStyle(.cyan)
@@ -371,7 +385,7 @@ struct ContentView: View {
                 }
                 .frame(height: 10)
                 .animation(.easeOut(duration: 0.14), value: vm.progress)
-            } else {
+            } else if vm.isBusy {
                 ProgressView().progressViewStyle(.linear).tint(.cyan).frame(height: 10)
             }
             Text(detail).font(.caption).foregroundStyle(.white.opacity(0.62))
@@ -401,6 +415,10 @@ struct ContentView: View {
                 Spacer()
             }
             .padding(.horizontal, 16).padding(.top, 4)
+            Text("在「文件」App 中选择 .apk；iCloud 文件请先下载到本机。仅校验通过的独立 APK 会发往电视。")
+                .font(.caption2).foregroundStyle(.white.opacity(0.55))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
             if !vm.installPhase.isEmpty || !vm.installError.isEmpty { installProgressCard.padding(.horizontal, 16) }
             GlassField(placeholder: "搜索中文名 / 包名", text: $vm.searchText)
                 .padding(.horizontal, 16)

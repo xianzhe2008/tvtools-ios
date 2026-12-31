@@ -550,23 +550,55 @@ final class TVViewModel: ObservableObject {
         }
         return nil
     }
+    func fileImportFailed(_ error: Error) {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError { return }
+        installError = "无法读取选中的文件：\(error.localizedDescription)。请在「文件」App 先下载到本机后重选。"
+        appendLog("本地文件选择失败：\(error.localizedDescription)")
+    }
     func installAPK(url: URL, setHomePackage: String? = nil) {
-        guard isConnected, !isBusy else { return }
+        guard !isBusy else { installError = "已有任务正在进行，请等待完成。"; return }
+        guard isConnected, let host = client.connectedHost else {
+            installError = "电视未连接。请重新连接后手动选择 APK。"
+            return
+        }
         isBusy = true
+        clearTransferProgress()
+        installError = ""
+        desktopNextStep = ""
+        installPhase = "正在读取并校验本地 APK…"
         let fileName = UUID().uuidString + ".apk"
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
         let remotePath = "/data/local/tmp/\(fileName)"
-        appendLog("推送 \(fileName) …")
+        appendLog("开始读取本地 APK；通过结构校验后才会传输")
         Task {
-            let accessing = url.startAccessingSecurityScopedResource()
-            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+            defer {
                 try? FileManager.default.removeItem(at: tempURL)
-                try FileManager.default.copyItem(at: url, to: tempURL)
-                defer { try? FileManager.default.removeItem(at: tempURL) }
+                isBusy = false
+                clearTransferProgress()
+            }
+            do {
+                // Hold security scope during background file provider access only.
+                try await Task.detached(priority: .userInitiated) {
+                    try APKImport.stage(url, to: tempURL)
+                }.value
+            } catch {
+                installError = "未向电视传输：\(error.localizedDescription)"
+                appendLog("本地 APK 未通过读取/校验：\(error.localizedDescription)")
+                return
+            }
+            guard isConnected, client.connectedHost == host else {
+                installError = "校验完成，但电视连接已变化。未传输，请重新连接后手动选择 APK。"
+                return
+            }
+            appendLog("本地 APK 结构校验通过；由电视系统最终确认安装")
+            installPhase = "校验通过，准备传输…"
+            do {
                 try await pushAndInstall(tempURL: tempURL, remotePath: remotePath, setHomePackage: setHomePackage)
-            } catch { appendLog("安装失败: \(error.localizedDescription)\n下一步：\(failureAdvice(error))") }
-            isBusy = false; clearTransferProgress()
+            } catch {
+                installError = "安装未完成：\(error.localizedDescription)"
+                appendLog("安装失败: \(error.localizedDescription)\n下一步：\(failureAdvice(error))")
+            }
         }
     }
     func updateProgress(sentBytes: Int64, totalBytes: Int64, generation: Int) {
