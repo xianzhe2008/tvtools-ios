@@ -35,6 +35,23 @@ struct APKImportTests {
             guard !FileManager.default.fileExists(atPath: badStage.path) else { fatalError("Invalid stage not cleaned") }
             print("PASS failed import cleaned private stage")
         }
+        let chosen = path("user-selected")
+        try FileManager.default.createDirectory(at: chosen, withIntermediateDirectories: true)
+        let local = chosen.appendingPathComponent("TV.APK")
+        try FileManager.default.copyItem(at: path("stored.apk"), to: local)
+        try FileManager.default.copyItem(at: path("ordinary.zip"), to: chosen.appendingPathComponent("fake.zip"))
+        try FileManager.default.createDirectory(at: chosen.appendingPathComponent("folder.apk"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: chosen.appendingPathComponent("link.apk"), withDestinationURL: path("stored.apk"))
+        let listed = try APKFolder.list(chosen)
+        guard listed.count == 1, listed[0].url.lastPathComponent == "TV.APK" else { fatalError("Folder listing leaked unsupported/nonregular file") }
+        let folderStage = path("folder-stage.apk")
+        try APKImport.stage(listed[0].url, to: folderStage, folder: chosen)
+        try APKValidator.validate(at: folderStage)
+        for outside in [path("stored.apk"), chosen.appendingPathComponent("link.apk"), chosen.appendingPathComponent("folder.apk")] {
+            do { try APKFolder.verifyDirectChild(outside, of: chosen); fatalError("Folder access escaped selected regular file") }
+            catch { print("PASS rejected outside/nonregular file: \(outside.lastPathComponent)") }
+        }
+        print("PASS explicit-folder selection lists and stages APK only")
         print("APK import regression tests passed")
     }
 }

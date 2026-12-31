@@ -29,6 +29,8 @@ struct ContentView: View {
     @StateObject private var vm = TVViewModel()
     @State private var tab = 0
     @State private var showingFilePicker = false
+    @State private var showingFolderPicker = false
+    @State private var pendingLocalAPK: URL?
     @State private var showingAppreciation = false
     @State private var pendingAction: (String, String)?
     @State private var pendingCatalog: (CatalogApp, Bool)?
@@ -92,10 +94,22 @@ struct ContentView: View {
                       allowsMultipleSelection: false) { result in
             switch result {
             case .success(let urls):
-                if let url = urls.first { vm.installAPK(url: url) }
+                if let url = urls.first { pendingLocalAPK = url }
             case .failure(let error):
                 vm.fileImportFailed(error)
             }
+        }
+        .sheet(isPresented: $showingFolderPicker) {
+            APKFolderView(vm: vm)
+        }
+        .alert("安装 APK 到电视？", isPresented: Binding(get: { pendingLocalAPK != nil }, set: { if !$0 { pendingLocalAPK = nil } })) {
+            Button("取消", role: .cancel) { pendingLocalAPK = nil }
+            Button("校验并安装") {
+                if let url = pendingLocalAPK { vm.installAPK(url: url) }
+                pendingLocalAPK = nil
+            }
+        } message: {
+            Text((pendingLocalAPK?.lastPathComponent ?? "") + "\n确认来源可信。先校验，再发往当前已连接的电视。")
         }
         .alert("确认操作？", isPresented: Binding(get: { pendingAction != nil }, set: { if !$0 { pendingAction = nil } })) {
             Button("取消", role: .cancel) { pendingAction = nil }
@@ -415,7 +429,9 @@ struct ContentView: View {
                 Spacer()
             }
             .padding(.horizontal, 16).padding(.top, 4)
-            Text("在「文件」App 中选择 .apk；iCloud 文件请先下载到本机。仅校验通过的独立 APK 会发往电视。")
+            GhostButton(title: "APK 灰色选不了？选择文件夹", symbol: "folder.fill", disabled: vm.isBusy) { showingFolderPicker = true }
+                .padding(.horizontal, 16)
+            Text("单个 APK 灰色时，点上方文件夹入口：选择「下载」整个文件夹（不是 APK），然后在本应用的文件列表里选包。微信收到的 APK 先保存到「文件」App。")
                 .font(.caption2).foregroundStyle(.white.opacity(0.55))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
@@ -916,7 +932,7 @@ struct ContentView: View {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 5.1.1 预览版 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 \(AppVersion.version)（\(AppVersion.buildLabel)）预览版 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }
