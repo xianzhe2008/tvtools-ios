@@ -134,8 +134,17 @@ final class TVViewModel: ObservableObject {
             guard response.url == UpdateFeed.endpoint, (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
             let next = try UpdateFeed.decode(data, minimum: feed?.revision ?? 0)
             feed = next
-            let current = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 36
-            updateNote = next.build > current ? "可用版本 \(next.version) · \(next.notes)" : "未发现更新版本"
+            if let current = AppVersion.build {
+                if next.build > current {
+                    updateNote = "可用版本 \(next.version)（\(next.build)） · \(next.notes)"
+                } else if next.build == current {
+                    updateNote = "已是更新源最新版本 \(next.version)（\(next.build)）"
+                } else {
+                    updateNote = "本机 \(AppVersion.version)（\(current)）比更新源 \(next.version)（\(next.build)）新"
+                }
+            } else {
+                updateNote = "本机版本信息无法读取；更新源版本 \(next.version)（\(next.build)）"
+            }
             loadCatalog(channel: "desktop", title: "云端桌面")
         } catch { updateNote = "更新源暂不可用，仍可使用内置桌面。" }
     }
@@ -556,7 +565,7 @@ final class TVViewModel: ObservableObject {
         installError = "无法读取选中的文件：\(error.localizedDescription)。请在「文件」App 先下载到本机后重选。"
         appendLog("本地文件选择失败：\(error.localizedDescription)")
     }
-    func installAPK(url: URL, setHomePackage: String? = nil) {
+    func installAPK(url: URL, setHomePackage: String? = nil, folder: URL? = nil) {
         guard !isBusy else { installError = "已有任务正在进行，请等待完成。"; return }
         guard isConnected, let host = client.connectedHost else {
             installError = "电视未连接。请重新连接后手动选择 APK。"
@@ -580,7 +589,7 @@ final class TVViewModel: ObservableObject {
             do {
                 // Hold security scope during background file provider access only.
                 try await Task.detached(priority: .userInitiated) {
-                    try APKImport.stage(url, to: tempURL)
+                    try APKImport.stage(url, to: tempURL, folder: folder)
                 }.value
             } catch {
                 installError = "未向电视传输：\(error.localizedDescription)"

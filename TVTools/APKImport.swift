@@ -200,9 +200,13 @@ enum APKValidator {
 /// A provider URL is usable only while access is held. Stage a bounded private copy
 /// under a coordinated read, then release the provider before the TV transfer.
 enum APKImport {
-    static func stage(_ source: URL, to destination: URL) throws {
-        let accessing = source.startAccessingSecurityScopedResource()
-        defer { if accessing { source.stopAccessingSecurityScopedResource() } }
+    static func stage(_ source: URL, to destination: URL, folder: URL? = nil) throws {
+        let scope = folder ?? source
+        let accessing = scope.startAccessingSecurityScopedResource()
+        defer { if accessing { scope.stopAccessingSecurityScopedResource() } }
+        if let folder {
+            try APKFolder.verifyDirectChild(source, of: folder)
+        }
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordinationError: NSError?
         var result: Result<Void, Error>?
