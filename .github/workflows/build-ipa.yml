@@ -89,6 +89,7 @@ jobs:
           python3 -m unittest discover -s Tools -p 'test_fake_adb.py'
           bash Tools/test-desktop-core.sh
           bash Tools/test-transport.sh
+          bash Tools/test-apk-import.sh
       - name: Build for simulator
         run: |
           xcodebuild -project TVTools.xcodeproj -scheme TVTools -configuration Debug \
