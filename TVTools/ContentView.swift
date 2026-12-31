@@ -642,6 +642,9 @@ struct ContentView: View {
                     }
                 }
                 panel {
+                    MediaControls(model: vm)
+                }
+                panel {
                     SectionHeader(title: "电视截图", subtitle: "看看电视现在显示什么")
                     PrimaryButton(title: "截取电视画面", symbol: "camera.fill", colors: [.purple, .pink],
                                   disabled: !vm.isConnected || vm.isBusy) { vm.takeScreenshot() }
@@ -869,7 +872,7 @@ struct ContentView: View {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 5.0.0 预览版 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 5.1.0 预览版 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }
@@ -1103,5 +1106,53 @@ struct RadarView: View {
         .frame(height: 170)
         .frame(maxWidth: .infinity)
         .onAppear { if !reduceMotion { withAnimation(.linear(duration: 3.0).repeatForever(autoreverses: false)) { sweep = true } } }
+    }
+}
+
+private struct MediaControls: View {
+    @ObservedObject var model: TVViewModel
+    @State private var digits = false
+    @AppStorage("remote.pad.last") var preferNumbers = false
+    private func key(_ title: String, _ code: Int) -> some View {
+        Button {
+            model.keyEvent(code, title)
+        } label: {
+            Text(title).font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(.white.opacity(0.095), in: RoundedRectangle(cornerRadius: 16))
+        }.buttonStyle(LiquidPress(cornerRadius: 16))
+        .disabled(!model.isConnected || model.isBusy)
+    }
+    var body: some View {
+        VStack(spacing: 12) {
+            Picker("控制模式", selection: $preferNumbers) {
+                Text("影音控制").tag(false)
+                Text("频道键盘").tag(true)
+            }.pickerStyle(.segmented)
+            if preferNumbers {
+                ForEach(0..<3, id: \.self) { row in
+                    HStack {
+                        ForEach(1..<4, id: \.self) { col in
+                            key(String(row * 3 + col), 7 + row * 3 + col)
+                        }
+                    }
+                }
+                HStack { key("删除",67); key("0",7); key("确认",66) }
+                HStack { key("频道 −",167); key("节目单",172); key("频道 +",166) }
+            } else {
+                HStack { key("快退",89); key("播放 / 暂停",85); key("快进",90) }
+                HStack { key("上一首",88); key("停止",86); key("下一首",87) }
+                HStack { key("字幕",175); key("搜索",84); key("最近任务",187) }
+            }
+            Text("按键响应取决于电视和播放器。").font(.caption).foregroundStyle(.secondary)
+            Divider()
+            HStack {
+                Button("打开电视助手") {
+                    model.shellLogged("am start -n cn.xianzhe.tvtools.tv2/cn.xianzhe.tools.Main", label: "电视助手")
+                }.disabled(!model.isConnected || model.isBusy)
+                Spacer()
+                Link("下载助手", destination: URL(string:"https://xianzhe2008.github.io/tv/get.html")!)
+            }.font(.subheadline.bold()).tint(.mint).frame(minHeight: 44)
+        }
     }
 }
