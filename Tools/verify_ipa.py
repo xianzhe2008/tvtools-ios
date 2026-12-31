@@ -6,6 +6,11 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     if roots!=["Payload/TVTools.app/Info.plist"]: raise ValueError("invalid payload")
     base=roots[0][:-10]
     info=plistlib.loads(z.read(roots[0]))
+    project=pathlib.Path('project.yml').read_text()
+    assert info['CFBundleShortVersionString']==re.search(r'MARKETING_VERSION: "([^"]+)"',project)[1]
+    assert info['CFBundleVersion']==re.search(r'CURRENT_PROJECT_VERSION: "([^"]+)"',project)[1]
+    assert info["CFBundleIdentifier"]=="com.example.tvtools"
+    assert not info.get('UIFileSharingEnabled') and not info.get('LSSupportsOpeningDocumentsInPlace'), "Private Documents must not be exposed"
     exe=base+info["CFBundleExecutable"]
     if not z.getinfo(exe).external_attr >> 16 & 0o111: raise ValueError("executable mode")
     if not z.read(base+'AerialNotices.txt'): raise ValueError("licenses")
