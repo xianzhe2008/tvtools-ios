@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "5.1.1"
-    CURRENT_PROJECT_VERSION: "38"
+    MARKETING_VERSION: "5.1.2"
+    CURRENT_PROJECT_VERSION: "39"
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
 targets:
@@ -30,6 +30,16 @@ targets:
         NSPhotoLibraryAddUsageDescription: 需要把赞赏码保存到你的相册，方便用微信扫码。
         NSBonjourServices:
           - _adb._tcp
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: org.android.package-archive
+            UTTypeDescription: Android APK
+            UTTypeConformsTo:
+              - public.data
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - apk
+              public.mime-type:
+                - application/vnd.android.package-archive
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
     settings:
