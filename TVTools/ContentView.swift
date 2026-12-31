@@ -7,6 +7,24 @@ import CryptoKit
 struct ContentView: View {
     @Environment(\.scenePhase) var scenePhase
     @AppStorage("authorNotice5") var accepted = false
+    @AppStorage("xzCountAllowed") private var countAllowed = false
+    @AppStorage("xzCounted") private var counted = false
+    @State private var audience = "—"
+    @MainActor private func visit() async {
+        guard accepted, countAllowed, !CommandLine.arguments.contains("-tvtools-selftest") else { return }
+        let op = counted ? "get" : "hit"
+        guard let url = URL(string: "https://countapi.mileshilliard.com/api/v1/\(op)/xztv8d72a91ios") else { return }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.httpShouldHandleCookies = false
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            struct Total: Decodable { let key: String; let value: Int }
+            let item = try JSONDecoder().decode(Total.self, from: data)
+            guard (response as? HTTPURLResponse)?.statusCode == 200, item.key == "xztv8d72a91ios", item.value >= 0 else { audience = "暂不可用"; return }
+            counted = true
+            audience = item.value.formatted()
+        } catch { if !Task.isCancelled { audience = "暂不可用" } }
+    }
     @State private var touchMode = true
     @StateObject private var vm = TVViewModel()
     @State private var tab = 0
@@ -49,6 +67,7 @@ struct ContentView: View {
                     .zIndex(10)
             }
         }
+        .task(id: accepted && countAllowed) { await visit() }
         .preferredColorScheme(.dark)
         .buttonStyle(LiquidPress())
         .scrollDismissesKeyboard(.interactively)
@@ -851,6 +870,13 @@ struct ContentView: View {
                     }
                 }
                 panel {
+                    SectionHeader(title: "iPhone 累计访客", subtitle: "按参与统计的安装估算 · 重装可能重复")
+                    Toggle("参与访客统计", isOn: $countAllowed)
+                    if countAllowed { Text(audience).font(.title.bold()).foregroundStyle(.mint) }
+                    Text("CountAPI 会收到请求 IP 和平台类别，不发送电视地址、设备编号或应用列表。关闭后停止请求。").font(.caption).foregroundStyle(.secondary)
+                    Link("查看各端访客", destination: URL(string: "https://xianzhe2008.github.io/tv/#visitors")!)
+                }
+                panel {
                     SectionHeader(title: "赞赏支持", subtitle: "这个工具帮到你的话，请作者喝杯咖啡")
                     Button { showingAppreciation = true } label: {
                         HStack(spacing: 12) {
@@ -872,7 +898,7 @@ struct ContentView: View {
                         IconBadge(symbol: "tv.fill", colors: [.blue, .purple], size: 44)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("TV桌面工具 iOS版").font(.system(size: 16, weight: .semibold)).foregroundStyle(.white)
-                            Text("版本 5.1.0 预览版 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
+                            Text("版本 5.1.1 预览版 · 开发者：贤哲").font(.caption).foregroundStyle(.white.opacity(0.55))
                         }
                         Spacer()
                     }
@@ -1148,7 +1174,7 @@ private struct MediaControls: View {
             Divider()
             HStack {
                 Button("打开电视助手") {
-                    model.shellLogged("am start -n cn.xianzhe.tvtools.tv2/cn.xianzhe.tools.Main", label: "电视助手")
+                    model.shellLogged("am start -n cn.xianzhe.tvtools.tv21/cn.xianzhe.tools.Main", label: "电视助手")
                 }.disabled(!model.isConnected || model.isBusy)
                 Spacer()
                 Link("下载助手", destination: URL(string:"https://xianzhe2008.github.io/tv/get.html")!)
@@ -1156,3 +1182,4 @@ private struct MediaControls: View {
         }
     }
 }
+
